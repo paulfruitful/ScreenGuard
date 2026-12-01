@@ -46,6 +46,7 @@ import com.paulfruitful.screenguard.classifier.SplitEvaluationMetrics
 import com.paulfruitful.screenguard.classifier.TemporalDecisionEngine
 import com.paulfruitful.screenguard.cooloff.CoolOffActivity
 import com.paulfruitful.screenguard.cooloff.CoolOffConfigStore
+import com.paulfruitful.screenguard.cooloff.CoolOffGateManager
 import com.paulfruitful.screenguard.cooloff.TriggerFrequencyTracker
 import com.paulfruitful.screenguard.doomscroll.BehaviouralProtectionCoordinator
 import com.paulfruitful.screenguard.doomscroll.DoomscrollConfig
@@ -451,7 +452,8 @@ class ScreenGuardModule(
                 coolingOffMinutes = obj.optInt(
                     "coolingOffMinutes",
                     AccountabilityRules.DEFAULT_COOLING_OFF_MINUTES
-                )
+                ),
+                lockForLife = obj.optBoolean("lockForLife", false)
             )
             val result = AccountabilityManager.enable(config, reactContext.applicationContext)
             EventBridge.emitAccountabilityStatus(result.status)
@@ -629,6 +631,13 @@ class ScreenGuardModule(
     fun setProtectionEnabled(enabled: Boolean, promise: Promise) {
         try {
             val appCtx = reactContext.applicationContext
+            if (!enabled && AccountabilityManager.isLockForLifeActive(appCtx)) {
+                promise.reject(
+                    "ERR_LOCKED_FOR_LIFE",
+                    "Lock for Life is active. Protection is permanently locked with an unrecoverable random password."
+                )
+                return
+            }
             if (!enabled && AccountabilityManager.isLockActive(appCtx)) {
                 promise.reject(
                     "ERR_PROTECTION_LOCKED",
@@ -636,9 +645,18 @@ class ScreenGuardModule(
                 )
                 return
             }
+            if (!enabled && !CoolOffGateManager.hasActiveUnlockPass(appCtx)) {
+                promise.reject(
+                    "ERR_COOL_OFF_REQUIRED",
+                    "Wait 5 minutes in the Cool-Off Room before pausing protection."
+                )
+                return
+            }
             val updated = LocalStorage.setProtectionEnabled(appCtx, enabled)
             if (!enabled) {
+                CoolOffGateManager.consumeUnlockPass(appCtx)
                 ProtectionCoordinator.onProtectionPaused(appCtx)
+                EventBridge.emitAccountabilityStatus(AccountabilityManager.getStatus(appCtx))
             }
             val serviceConnected = ScreenGuardAccessibilityService.isServiceConnected()
             val permissionGranted = ScreenGuardAccessibilityService
@@ -691,11 +709,17 @@ class ScreenGuardModule(
         try {
             val appCtx = reactContext.applicationContext
             var updated = LocalStorage.updatePreferencesFromJson(appCtx, prefsJson)
-            if (!updated.protectionEnabled && AccountabilityManager.isLockActive(appCtx)) {
+            if (!updated.protectionEnabled &&
+                (AccountabilityManager.isLockForLifeActive(appCtx) ||
+                    AccountabilityManager.isLockActive(appCtx) ||
+                    !CoolOffGateManager.hasActiveUnlockPass(appCtx))
+            ) {
                 updated = LocalStorage.setProtectionEnabled(appCtx, true)
             }
             if (!updated.protectionEnabled) {
+                CoolOffGateManager.consumeUnlockPass(appCtx)
                 ProtectionCoordinator.onProtectionPaused(appCtx)
+                EventBridge.emitAccountabilityStatus(AccountabilityManager.getStatus(appCtx))
             }
             val serviceConnected = ScreenGuardAccessibilityService.isServiceConnected()
 
@@ -871,6 +895,27 @@ class ScreenGuardModule(
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("ERR_COOLOFF_OPEN", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun openPauseUnlockCoolOffGate(purpose: String, promise: Promise) {
+        try {
+            val ctx = reactContext.applicationContext
+            if (AccountabilityManager.isLockForLifeActive(ctx)) {
+                promise.reject(
+                    "ERR_LOCKED_FOR_LIFE",
+                    "Lock for Life is active. Protection cannot be paused or unlocked."
+                )
+                return
+            }
+            ProtectionCoordinator.openPauseUnlockCoolOffGateOverlay(
+                context = ctx,
+                purpose = purpose.ifBlank { "PAUSE_PROTECTION" }
+            )
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("ERR_COOLOFF_GATE_OPEN", e.message, e)
         }
     }
 
@@ -1222,10 +1267,15 @@ class ScreenGuardModule(
             )
             val result = Arguments.createArray()
             entries.forEach { (packageName, label, isSystem) ->
+                val isProtected = com.paulfruitful.screenguard.protection.ProtectedAppPolicy.isNonExcludable(
+                    context,
+                    packageName
+                )
                 result.pushMap(Arguments.createMap().apply {
                     putString("packageName", packageName)
                     putString("label", label)
                     putBoolean("isSystem", isSystem)
+                    putBoolean("isProtected", isProtected)
                 })
             }
             promise.resolve(result)

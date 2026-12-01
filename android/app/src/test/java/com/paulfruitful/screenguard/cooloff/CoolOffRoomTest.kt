@@ -1,5 +1,6 @@
 package com.paulfruitful.screenguard.cooloff
 
+import com.paulfruitful.screenguard.accountability.CommitmentPresets
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -115,5 +116,13 @@ class CoolOffRoomTest {
         assertTrue(selected.passage.isNotBlank())
         assertTrue(selected.reflectionPrompt.isNotBlank())
         assertEquals(CoolOffScriptureRepository.TRANSLATION_WEB, selected.translation)
+    }
+
+    @Test
+    fun lockForLifeAndPauseUnlockGate_constantsAreConfiguredProperly() {
+        assertTrue(CommitmentPresets.isValidType(CommitmentPresets.LOCK_FOR_LIFE))
+        assertEquals(36500, CommitmentPresets.daysFor(CommitmentPresets.LOCK_FOR_LIFE, 1))
+        assertEquals(5, CoolOffGateManager.REQUIRED_COOL_OFF_MINUTES)
+        assertEquals(300, CoolOffGateManager.REQUIRED_COOL_OFF_SECONDS)
     }
 }

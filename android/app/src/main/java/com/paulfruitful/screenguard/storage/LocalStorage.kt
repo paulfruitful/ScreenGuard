@@ -2,6 +2,7 @@ package com.paulfruitful.screenguard.storage
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.paulfruitful.screenguard.protection.ProtectedAppPolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -152,7 +153,7 @@ object LocalStorage {
             }
             val loaded = UserPreferencesData(
                 protectionEnabled = obj.optBoolean("protectionEnabled", true),
-                excludedPackages = excludedSet,
+                excludedPackages = ProtectedAppPolicy.filterAllowedExclusions(null, excludedSet),
                 samplingIntervalMs = 1020L,
                 debounceDelayMs = 65L,
                 preferWindowCapture = obj.optBoolean("preferWindowCapture", true),
@@ -203,7 +204,7 @@ object LocalStorage {
                 protectionEnabled = if (patch.has("protectionEnabled")) {
                     patch.optBoolean("protectionEnabled", current.protectionEnabled)
                 } else current.protectionEnabled,
-                excludedPackages = updatedExcluded,
+                excludedPackages = ProtectedAppPolicy.filterAllowedExclusions(context, updatedExcluded),
                 samplingIntervalMs = if (patch.has("samplingIntervalMs")) {
                     patch.optLong("samplingIntervalMs", current.samplingIntervalMs).coerceAtLeast(1050L)
                 } else current.samplingIntervalMs,

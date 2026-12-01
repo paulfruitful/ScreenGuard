@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Base64
 import com.paulfruitful.screenguard.admin.DeviceAdminController
+import com.paulfruitful.screenguard.cooloff.CoolOffGateManager
 import com.paulfruitful.screenguard.storage.ActivityLogRecord
 import com.paulfruitful.screenguard.storage.LocalStorage
 import org.json.JSONObject
@@ -49,6 +50,13 @@ object AccountabilityManager {
         loadState(context).active
     }
 
+    /** True when Lock for Life (unrecoverable random password) is active. */
+    fun isLockForLifeActive(context: Context? = null): Boolean = synchronized(lock) {
+        initOnce(context)
+        val state = loadState(context)
+        state.active && state.lockForLife
+    }
+
     private fun prefs(context: Context?) = (context?.applicationContext ?: appContext
     ?: throw IllegalStateException("AccountabilityManager is not initialized"))
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -59,6 +67,7 @@ object AccountabilityManager {
             val obj = JSONObject(raw)
             AccountabilityState(
                 active = obj.optBoolean("active", false),
+                lockForLife = obj.optBoolean("lockForLife", false),
                 durationType = obj.optString("durationType", "NONE"),
                 commitmentDays = obj.optInt("commitmentDays", 0),
                 startedAtMs = obj.optLong("startedAtMs", 0L),
@@ -85,6 +94,7 @@ object AccountabilityManager {
     private fun saveState(state: AccountabilityState, context: Context? = null) {
         val obj = JSONObject().apply {
             put("active", state.active)
+            put("lockForLife", state.lockForLife)
             put("durationType", state.durationType)
             put("commitmentDays", state.commitmentDays)
             put("startedAtMs", state.startedAtMs)
@@ -155,8 +165,15 @@ object AccountabilityManager {
                     "Based on the Android wall clock, which survives restart and reboot but is not tamper-proof on an unmanaged device."
             }
 
+            val gateCtx = context?.applicationContext ?: appContext!!
+            val gateUnlocked = CoolOffGateManager.hasActiveUnlockPass(gateCtx)
+            val gateRemaining = CoolOffGateManager.getUnlockPassRemainingMs(gateCtx)
+
             return AccountabilityStatus(
                 active = active,
+                lockForLife = active && state.lockForLife,
+                coolOffGateUnlocked = gateUnlocked,
+                coolOffGateRemainingMs = gateRemaining,
                 mode = mode,
                 durationType = if (active) state.durationType else "NONE",
                 commitmentDays = if (active) state.commitmentDays else 0,
@@ -202,28 +219,37 @@ object AccountabilityManager {
             if (current.active && now < current.endsAtMs) {
                 throw IllegalStateException("An accountability commitment is already active.")
             }
-            if (!CommitmentPresets.isValidType(config.durationType)) {
+            val isLifelong = config.lockForLife || config.durationType == CommitmentPresets.LOCK_FOR_LIFE
+            val effectiveDurationType = if (isLifelong) CommitmentPresets.LOCK_FOR_LIFE else config.durationType
+            if (!CommitmentPresets.isValidType(effectiveDurationType)) {
                 throw IllegalArgumentException("Unsupported commitment duration.")
             }
-            val days = CommitmentPresets.daysFor(config.durationType, config.customDays)
+            val days = CommitmentPresets.daysFor(effectiveDurationType, config.customDays)
             val cooling = config.coolingOffMinutes.coerceIn(
                 AccountabilityRules.MIN_COOLING_OFF_MINUTES,
                 AccountabilityRules.MAX_COOLING_OFF_MINUTES
             )
             val pin = config.pin.trim()
-            if (pin.isNotEmpty() && !isPinValid(pin)) {
+            if (!isLifelong && pin.isNotEmpty() && !isPinValid(pin)) {
                 throw IllegalArgumentException(
                     "PIN must be ${AccountabilityRules.MIN_PIN_LENGTH}-${AccountabilityRules.MAX_PIN_LENGTH} digits."
                 )
             }
 
             val recoveryCode = generateRecoveryCode()
-            val pinSecrets = if (pin.isEmpty()) null to null else hashSecret(pin)
+            val pinSecrets = if (isLifelong) {
+                hashSecret(generateLifelongRandomPassword())
+            } else if (pin.isEmpty()) {
+                null to null
+            } else {
+                hashSecret(pin)
+            }
             val recoverySecrets = hashSecret(recoveryCode)
             val durationMs = TimeUnit.DAYS.toMillis(days.toLong())
             val newState = AccountabilityState(
                 active = true,
-                durationType = config.durationType,
+                lockForLife = isLifelong,
+                durationType = effectiveDurationType,
                 commitmentDays = days,
                 startedAtMs = now,
                 endsAtMs = now + durationMs,
@@ -231,24 +257,35 @@ object AccountabilityManager {
                 pinSalt = pinSecrets.second,
                 recoveryCodeHash = recoverySecrets.first,
                 recoveryCodeSalt = recoverySecrets.second,
-                recoveryCodeHint = maskRecoveryCode(recoveryCode),
+                recoveryCodeHint = if (isLifelong) {
+                    "LOCKED FOR LIFE (UNRECOVERABLE)"
+                } else {
+                    maskRecoveryCode(recoveryCode)
+                },
                 coolingOffMinutes = cooling,
                 deactivationRequestedAtMs = 0L,
                 lastObservedWallMs = now,
-                lastEvent = "ACCOUNTABILITY_ENABLED",
+                lastEvent = if (isLifelong) "LOCK_FOR_LIFE_ENABLED" else "ACCOUNTABILITY_ENABLED",
                 lastEventTimestampMs = now
             )
             saveState(newState, context)
             appendLog(
                 context,
-                "ACCOUNTABILITY_ENABLED",
-                "Accountability enabled for $days day(s)",
-                "Voluntary commitment until ${java.util.Date(newState.endsAtMs)}. " +
-                    "PIN confirmation ${if (pin.isEmpty()) "off" else "on"}; " +
-                    "cooling-off ${cooling} min. This is not an Android-enforced uninstall block.",
+                newState.lastEvent,
+                if (isLifelong) "Lock for Life enabled" else "Accountability enabled for $days day(s)",
+                if (isLifelong) {
+                    "Generated an unrecoverable random password to permanently lock Uninstall Protection, Pause Protection, and DNS Filter."
+                } else {
+                    "Voluntary commitment until ${java.util.Date(newState.endsAtMs)}. " +
+                        "PIN confirmation ${if (pin.isEmpty()) "off" else "on"}; " +
+                        "cooling-off ${cooling} min. This is not an Android-enforced uninstall block."
+                },
                 now
             )
-            return EnableAccountabilityResult(getStatus(context), recoveryCode)
+            return EnableAccountabilityResult(
+                status = getStatus(context),
+                recoveryCode = if (isLifelong) "" else recoveryCode
+            )
         }
     }
 
@@ -308,10 +345,21 @@ object AccountabilityManager {
     fun confirmDeactivation(secretInput: String, context: Context? = null): AccountabilityStatus {
         synchronized(lock) {
             initOnce(context)
+            val ctx = context?.applicationContext ?: appContext!!
             val now = System.currentTimeMillis()
-            val current = loadState(context)
+            val current = loadState(ctx)
             if (!current.active) {
                 throw IllegalStateException("Uninstall protection is not active.")
+            }
+            if (current.lockForLife) {
+                throw IllegalStateException(
+                    "Lock for Life is active. Uninstall Protection and Pause Protection are permanently locked with an unrecoverable random password."
+                )
+            }
+            if (!CoolOffGateManager.hasActiveUnlockPass(ctx)) {
+                throw IllegalStateException(
+                    "COOL_OFF_REQUIRED: Wait 5 minutes in the Cool-Off Room before unlocking protection."
+                )
             }
             if (current.pinHash != null) {
                 val input = secretInput.trim()
@@ -329,9 +377,11 @@ object AccountabilityManager {
                 }
             }
 
+            CoolOffGateManager.consumeUnlockPass(ctx)
             val earlyExit = now < current.endsAtMs
             val updated = AccountabilityState(
                 active = false,
+                lockForLife = false,
                 durationType = "NONE",
                 commitmentDays = 0,
                 startedAtMs = 0L,
@@ -371,6 +421,9 @@ object AccountabilityManager {
             val current = loadState(context)
             if (!current.active) {
                 throw IllegalStateException("Enable accountability before setting a PIN.")
+            }
+            if (current.lockForLife) {
+                throw IllegalStateException("Lock for Life is active. PIN cannot be changed.")
             }
             val trimmed = pin.trim()
             val (hash, salt) = if (trimmed.isEmpty()) null to null else {
@@ -458,6 +511,14 @@ object AccountabilityManager {
     private fun isPinValid(pin: String): Boolean =
         pin.length in AccountabilityRules.MIN_PIN_LENGTH..AccountabilityRules.MAX_PIN_LENGTH &&
             pin.all { it.isDigit() }
+
+    private fun generateLifelongRandomPassword(): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+"
+        val random = SecureRandom()
+        return (0 until 24).joinToString("") {
+            alphabet[random.nextInt(alphabet.length)].toString()
+        }
+    }
 
     private fun generateRecoveryCode(): String {
         val random = SecureRandom()

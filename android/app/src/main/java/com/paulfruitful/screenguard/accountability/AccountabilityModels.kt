@@ -14,20 +14,23 @@ object CommitmentPresets {
     const val SEVEN_DAYS = "SEVEN_DAYS"
     const val THIRTY_DAYS = "THIRTY_DAYS"
     const val CUSTOM = "CUSTOM"
+    const val LOCK_FOR_LIFE = "LOCK_FOR_LIFE"
 
     const val MIN_CUSTOM_DAYS = 1
     const val MAX_CUSTOM_DAYS = 365
+    const val LOCK_FOR_LIFE_DAYS = 36500
 
     fun daysFor(type: String, customDays: Int): Int = when (type) {
         ONE_DAY -> 1
         SEVEN_DAYS -> 7
         THIRTY_DAYS -> 30
+        LOCK_FOR_LIFE -> LOCK_FOR_LIFE_DAYS
         CUSTOM -> customDays.coerceIn(MIN_CUSTOM_DAYS, MAX_CUSTOM_DAYS)
         else -> 1
     }
 
     fun isValidType(type: String): Boolean = type in setOf(
-        ONE_DAY, SEVEN_DAYS, THIRTY_DAYS, CUSTOM
+        ONE_DAY, SEVEN_DAYS, THIRTY_DAYS, CUSTOM, LOCK_FOR_LIFE
     )
 }
 
@@ -35,7 +38,8 @@ data class AccountabilityConfig(
     val durationType: String,
     val customDays: Int = 1,
     val pin: String = "",
-    val coolingOffMinutes: Int = AccountabilityRules.DEFAULT_COOLING_OFF_MINUTES
+    val coolingOffMinutes: Int = AccountabilityRules.DEFAULT_COOLING_OFF_MINUTES,
+    val lockForLife: Boolean = false
 )
 
 object AccountabilityRules {
@@ -54,6 +58,7 @@ object AccountabilityRules {
  */
 data class AccountabilityState(
     val active: Boolean = false,
+    val lockForLife: Boolean = false,
     val durationType: String = "NONE",
     val commitmentDays: Int = 0,
     val startedAtMs: Long = 0L,
@@ -91,6 +96,9 @@ data class EnableAccountabilityResult(
 
 data class AccountabilityStatus(
     val active: Boolean,
+    val lockForLife: Boolean,
+    val coolOffGateUnlocked: Boolean,
+    val coolOffGateRemainingMs: Long,
     val mode: String,
     val durationType: String,
     val commitmentDays: Int,

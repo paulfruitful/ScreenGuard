@@ -256,6 +256,7 @@ export interface InstalledApp {
   packageName: string;
   label: string;
   isSystem: boolean;
+  isProtected?: boolean;
 }
 
 export interface UserPreferences {
@@ -286,6 +287,7 @@ export type CommitmentDurationType =
   | 'SEVEN_DAYS'
   | 'THIRTY_DAYS'
   | 'CUSTOM'
+  | 'LOCK_FOR_LIFE'
   | 'NONE';
 
 export interface AccountabilityConfig {
@@ -293,6 +295,7 @@ export interface AccountabilityConfig {
   customDays: number;
   pin: string;
   coolingOffMinutes: number;
+  lockForLife?: boolean;
 }
 
 export interface EnableAccountabilityResult {
@@ -307,6 +310,9 @@ export interface EnableAccountabilityResult {
  */
 export interface AccountabilityStatus {
   active: boolean;
+  lockForLife?: boolean;
+  coolOffGateUnlocked?: boolean;
+  coolOffGateRemainingMs?: number;
   mode: AccountabilityMode | string;
   durationType: CommitmentDurationType | string;
   commitmentDays: number;

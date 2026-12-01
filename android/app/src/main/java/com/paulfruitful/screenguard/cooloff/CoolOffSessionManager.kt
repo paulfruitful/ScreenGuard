@@ -1,6 +1,8 @@
 package com.paulfruitful.screenguard.cooloff
 
 import android.content.Context
+import com.paulfruitful.screenguard.accountability.AccountabilityManager
+import com.paulfruitful.screenguard.bridge.EventBridge
 import com.paulfruitful.screenguard.doomscroll.BehaviouralProtectionCoordinator
 import com.paulfruitful.screenguard.storage.ActivityLogRecord
 import com.paulfruitful.screenguard.storage.LocalStorage
@@ -18,8 +20,61 @@ data class CoolOffSessionState(
     val startedAtWallMs: Long,
     val audioCategory: InstrumentalCategory,
     val audioMuted: Boolean,
-    val audioVolume: Float
+    val audioVolume: Float,
+    val isPauseUnlockGate: Boolean = false
 )
+
+/**
+ * Enforces the mandatory 5-minute Cool-Off Room gate before pausing protection or
+ * unlocking Uninstall Protection (for users who did not enable Lock for Life).
+ */
+object CoolOffGateManager {
+    private const val PREFS_NAME = "screenguard_cooloff_gate_v1"
+    private const val KEY_PASS_EXPIRES_AT_MS = "unlock_pass_expires_at_ms"
+    private const val KEY_GATE_PURPOSE = "unlock_gate_purpose"
+
+    const val REQUIRED_COOL_OFF_MINUTES = 5
+    const val REQUIRED_COOL_OFF_SECONDS = REQUIRED_COOL_OFF_MINUTES * 60
+    const val UNLOCK_PASS_WINDOW_MS = 3 * 60_000L
+
+    private val lock = Any()
+
+    fun hasActiveUnlockPass(context: Context): Boolean = synchronized(lock) {
+        val expiresAt = prefs(context).getLong(KEY_PASS_EXPIRES_AT_MS, 0L)
+        System.currentTimeMillis() < expiresAt
+    }
+
+    fun getUnlockPassRemainingMs(context: Context): Long = synchronized(lock) {
+        val expiresAt = prefs(context).getLong(KEY_PASS_EXPIRES_AT_MS, 0L)
+        (expiresAt - System.currentTimeMillis()).coerceAtLeast(0L)
+    }
+
+    fun getGatePurpose(context: Context): String = synchronized(lock) {
+        prefs(context).getString(KEY_GATE_PURPOSE, "PAUSE_PROTECTION") ?: "PAUSE_PROTECTION"
+    }
+
+    fun setGatePurpose(context: Context, purpose: String) {
+        synchronized(lock) {
+            prefs(context).edit().putString(KEY_GATE_PURPOSE, purpose).apply()
+        }
+    }
+
+    fun grantUnlockPass(context: Context, durationMs: Long = UNLOCK_PASS_WINDOW_MS) {
+        synchronized(lock) {
+            val expiresAt = System.currentTimeMillis() + durationMs.coerceAtLeast(1000L)
+            prefs(context).edit().putLong(KEY_PASS_EXPIRES_AT_MS, expiresAt).commit()
+        }
+    }
+
+    fun consumeUnlockPass(context: Context) {
+        synchronized(lock) {
+            prefs(context).edit().remove(KEY_PASS_EXPIRES_AT_MS).commit()
+        }
+    }
+
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+}
 
 /**
  * Manages the active Cool-Off session lifecycle, persistence across Activity recreation /
@@ -48,10 +103,11 @@ object CoolOffSessionManager {
     fun startFreshSession(
         context: Context,
         durationMinutes: Int? = null,
-        exerciseId: String? = null
+        exerciseId: String? = null,
+        isPauseUnlockGate: Boolean = false
     ): CoolOffSessionState {
         synchronized(lock) {
-            return createNewSessionLocked(context, durationMinutes, exerciseId)
+            return createNewSessionLocked(context, durationMinutes, exerciseId, isPauseUnlockGate)
         }
     }
 
@@ -127,6 +183,15 @@ object CoolOffSessionManager {
             )
             saveLocked(context, completed)
             TriggerFrequencyTracker.onCoolOffSessionCompleted(context)
+            if (current.isPauseUnlockGate &&
+                current.durationSeconds >= CoolOffGateManager.REQUIRED_COOL_OFF_SECONDS
+            ) {
+                CoolOffGateManager.grantUnlockPass(context)
+                try {
+                    EventBridge.emitAccountabilityStatus(AccountabilityManager.getStatus(context))
+                } catch (_: Exception) {
+                }
+            }
             try {
                 BehaviouralProtectionCoordinator.onCoolOffSessionCompleted(context)
             } catch (_: Exception) {
@@ -151,11 +216,14 @@ object CoolOffSessionManager {
     private fun createNewSessionLocked(
         context: Context,
         requestedDurationMinutes: Int? = null,
-        requestedExerciseId: String? = null
+        requestedExerciseId: String? = null,
+        isPauseUnlockGate: Boolean = false
     ): CoolOffSessionState {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val config = CoolOffConfigStore.load(context)
-        val durationMin = if (requestedDurationMinutes != null && requestedDurationMinutes in 1..60) {
+        val durationMin = if (isPauseUnlockGate) {
+            CoolOffGateManager.REQUIRED_COOL_OFF_MINUTES
+        } else if (requestedDurationMinutes != null && requestedDurationMinutes in 1..60) {
             requestedDurationMinutes
         } else {
             config.safeDurationMinutes
@@ -181,7 +249,8 @@ object CoolOffSessionManager {
             startedAtWallMs = System.currentTimeMillis(),
             audioCategory = config.audioCategory,
             audioMuted = config.audioMuted,
-            audioVolume = config.audioVolume
+            audioVolume = config.audioVolume,
+            isPauseUnlockGate = isPauseUnlockGate
         )
         saveLocked(context, session)
         return session
@@ -203,7 +272,8 @@ object CoolOffSessionManager {
                 startedAtWallMs = obj.optLong("startedAtWallMs", System.currentTimeMillis()),
                 audioCategory = InstrumentalCategory.fromString(obj.optString("audioCategory")),
                 audioMuted = obj.optBoolean("audioMuted", false),
-                audioVolume = obj.optDouble("audioVolume", 0.55).toFloat().coerceIn(0f, 1f)
+                audioVolume = obj.optDouble("audioVolume", 0.55).toFloat().coerceIn(0f, 1f),
+                isPauseUnlockGate = obj.optBoolean("isPauseUnlockGate", false)
             )
         } catch (_: Exception) {
             null
@@ -224,6 +294,7 @@ object CoolOffSessionManager {
             put("audioCategory", session.audioCategory.name)
             put("audioMuted", session.audioMuted)
             put("audioVolume", session.audioVolume.toDouble())
+            put("isPauseUnlockGate", session.isPauseUnlockGate)
         }
         sp.edit().putString(KEY_ACTIVE_SESSION, obj.toString()).apply()
     }

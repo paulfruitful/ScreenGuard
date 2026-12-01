@@ -275,6 +275,8 @@ object CoolOffOverlayViews {
         private val context: Context,
         durationMinutes: Int?,
         forceNew: Boolean,
+        private val isPauseUnlockGate: Boolean = false,
+        private val onCancelGateWithoutUnlock: (() -> Unit)? = null,
         private val onSessionFinishedAndClose: () -> Unit
     ) {
         private val handler = Handler(Looper.getMainLooper())
@@ -284,7 +286,13 @@ object CoolOffOverlayViews {
             onStateChanged = { state -> renderVoiceToggleButton(state) },
             onSpeakingActiveChanged = { active -> audioEngine.setVoiceDucking(active) }
         )
-        private var session: CoolOffSessionState = if (forceNew) {
+        private var session: CoolOffSessionState = if (isPauseUnlockGate) {
+            CoolOffSessionManager.startFreshSession(
+                context = context,
+                durationMinutes = CoolOffGateManager.REQUIRED_COOL_OFF_MINUTES,
+                isPauseUnlockGate = true
+            )
+        } else if (forceNew) {
             CoolOffSessionManager.startFreshSession(context, durationMinutes)
         } else {
             CoolOffSessionManager.getOrCreateSession(context, durationMinutes)
@@ -351,7 +359,11 @@ object CoolOffOverlayViews {
             }
 
             val badge = TextView(context).apply {
-                text = "Screen Guard · Cool-Off Room"
+                text = if (isPauseUnlockGate) {
+                    "5-Minute Pause / Unlock Cool-Off"
+                } else {
+                    "Screen Guard · Cool-Off Room"
+                }
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(Color.WHITE)
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -566,12 +578,43 @@ object CoolOffOverlayViews {
             activeSection.addView(muteBtn)
 
             statusHint = TextView(context).apply {
-                text = "Stay here until the timer finishes to complete your Cool-Off."
+                text = if (isPauseUnlockGate) {
+                    "Wait 5 minutes here before pausing or unlocking protection. If this was temptation, cancel below to stay protected."
+                } else {
+                    "Stay here until the timer finishes to complete your Cool-Off."
+                }
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(TEXT_SECONDARY)
                 gravity = Gravity.CENTER
             }
             activeSection.addView(statusHint)
+
+            if (isPauseUnlockGate) {
+                val cancelGateBtn = TextView(context).apply {
+                    text = "Cancel & Stay Protected"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTextColor(TEXT_PRIMARY)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(context, 999f)
+                        setColor(Color.parseColor("#EEF3FA"))
+                        setStroke(dpInt(context, 1f), BORDER)
+                    }
+                    setPadding(dpInt(context, 16f), dpInt(context, 11f), dpInt(context, 16f), dpInt(context, 11f))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dpInt(context, 12f) }
+                    setOnClickListener {
+                        stop()
+                        (onCancelGateWithoutUnlock ?: onSessionFinishedAndClose).invoke()
+                    }
+                }
+                activeSection.addView(cancelGateBtn)
+            }
 
             // Completion Section (initially hidden)
             doneSection = LinearLayout(context).apply {
@@ -611,7 +654,11 @@ object CoolOffOverlayViews {
                 ).apply { bottomMargin = dpInt(context, 10f) }
             })
             doneSection.addView(TextView(context).apply {
-                text = "You chose self-control over impulse. Protection remains active."
+                text = if (isPauseUnlockGate) {
+                    "You completed the 5-minute Cool-Off wait. You now have 3 minutes to confirm pausing or unlocking in Screen Guard."
+                } else {
+                    "You chose self-control over impulse. Protection remains active."
+                }
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setTextColor(TEXT_SECONDARY)
                 gravity = Gravity.CENTER
@@ -621,7 +668,7 @@ object CoolOffOverlayViews {
                 ).apply { bottomMargin = dpInt(context, 20f) }
             })
             finishBtn = TextView(context).apply {
-                text = "Return to Home"
+                text = if (isPauseUnlockGate) "Return to Screen Guard" else "Return to Home"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                 setTextColor(GOLD_TEXT)
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)

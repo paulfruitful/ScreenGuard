@@ -260,6 +260,65 @@ object AccessibilityScreenshotCapturer {
         }
     }
 
+    /**
+     * Captures ONLY the underlying application window ([windowId]) behind an active
+     * ScreenGuard overlay on Android 14+ (API 34+) via [AccessibilityService.takeScreenshotOfWindow].
+     *
+     * Never falls back to `DEFAULT_DISPLAY` and never flashes the overlay transparent,
+     * so there is zero security/timing bypass.
+     */
+    suspend fun captureWindowBehindOverlay(
+        service: AccessibilityService?,
+        windowId: Int,
+        packageName: String
+    ): ProcessedScreenshotOutcome {
+        if (service == null) {
+            return failureOutcome("BEHIND_OVERLAY_WINDOW", packageName, windowId, "SERVICE_DISCONNECTED")
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return failureOutcome("BEHIND_OVERLAY_WINDOW", packageName, windowId, "WINDOW_API_REQUIRES_ANDROID_14")
+        }
+        if (windowId < 0 || ServiceHealthMonitor.shouldBypassWindowCapture(windowId)) {
+            return failureOutcome("BEHIND_OVERLAY_WINDOW", packageName, windowId, "INVALID_OR_BYPASSED_WINDOW")
+        }
+        if (!captureInProgress.compareAndSet(false, true)) {
+            return failureOutcome("BEHIND_OVERLAY_WINDOW", packageName, windowId, "CAPTURE_IN_PROGRESS")
+        }
+
+        try {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val elapsedSinceLast = nowElapsed - lastScreenshotRequestElapsedMs.get()
+            if (elapsedSinceLast < ANDROID_MIN_SCREENSHOT_INTERVAL_MS) {
+                val waitMs = (ANDROID_MIN_SCREENSHOT_INTERVAL_MS - elapsedSinceLast)
+                    .coerceIn(1L, ANDROID_MIN_SCREENSHOT_INTERVAL_MS)
+                delay(waitMs)
+            }
+
+            lastScreenshotRequestElapsedMs.set(SystemClock.elapsedRealtime())
+            val startNs = SystemClock.elapsedRealtimeNanos()
+            val attempt = withTimeoutOrNull(1500L) {
+                requestWindowScreenshot(service, windowId)
+            } ?: RawCaptureAttempt(null, AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_WINDOW)
+
+            if (attempt.result != null) {
+                ServiceHealthMonitor.onCaptureSuccess(usedWindowApi = true)
+                return ScreenshotProcessor.processScreenshotResult(
+                    screenshotResult = attempt.result,
+                    captureStartedElapsedNs = startNs,
+                    captureMethod = "behindOverlayWindow($windowId)",
+                    packageName = packageName,
+                    windowId = windowId,
+                    holdInMemoryPreview = false
+                )
+            }
+
+            val errStr = mapErrorCodeToString(attempt.errorCode)
+            return failureOutcome("behindOverlayWindow($windowId)", packageName, windowId, errStr)
+        } finally {
+            captureInProgress.set(false)
+        }
+    }
+
     private data class RawCaptureAttempt(
         val result: AccessibilityService.ScreenshotResult?,
         val errorCode: Int

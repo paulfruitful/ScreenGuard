@@ -12,10 +12,12 @@ import android.provider.Browser
 import com.paulfruitful.screenguard.MainActivity
 import com.paulfruitful.screenguard.accessibility.ActiveWindowResolver
 import com.paulfruitful.screenguard.accessibility.ScreenGuardAccessibilityService
+import com.paulfruitful.screenguard.accountability.AccountabilityManager
 import com.paulfruitful.screenguard.bridge.EventBridge
 import com.paulfruitful.screenguard.classifier.ClassificationResult
 import com.paulfruitful.screenguard.cooloff.CoolOffActivity
 import com.paulfruitful.screenguard.cooloff.CoolOffConfigStore
+import com.paulfruitful.screenguard.cooloff.CoolOffGateManager
 import com.paulfruitful.screenguard.cooloff.TriggerFrequencyTracker
 import com.paulfruitful.screenguard.doomscroll.BehaviouralProtectionCoordinator
 import com.paulfruitful.screenguard.doomscroll.DoomscrollInterventionLevel
@@ -49,6 +51,12 @@ object ProtectionCoordinator {
     private var activeProtectedPackage: String = "None"
 
     @Volatile
+    private var activeProtectedWindowId: Int = -1
+
+    @Volatile
+    private var activeTriggerModelVersion: String = ""
+
+    @Volatile
     private var activeProtectedAppLabel: String = "None"
 
     @Volatile
@@ -64,6 +72,17 @@ object ProtectionCoordinator {
     private var suppressHideOnAppSwitchUntilMs: Long = 0L
 
     fun isOverlayVisible(): Boolean = overlayController?.isVisible() == true
+
+    fun isInInteractiveBreakOrCoolOff(): Boolean = overlayController?.isInInteractiveBreakOrCoolOff() == true
+
+    fun getActiveProtectedPackage(): String = activeProtectedPackage
+
+    fun getActiveProtectedWindowId(): Int = activeProtectedWindowId
+
+    fun getActiveInterventionSource(): InterventionSource = activeInterventionSource
+
+    fun isDeterministicUrlTrigger(): Boolean =
+        activeTriggerModelVersion == ProtectionDecisionEngine.DETERMINISTIC_URL_MODEL_VERSION
 
     fun setOverlayTransparentForProbe(transparent: Boolean) {
         // Security hardening: never flash an active Protective Shield or Cool-Off overlay
@@ -117,7 +136,8 @@ object ProtectionCoordinator {
         val pkg = result.packageName.ifBlank {
             ScreenGuardAccessibilityService.currentForegroundPackage
         }
-        val isExcluded = prefs.excludedPackages.contains(pkg) || pkg == SELF_PACKAGE
+        val isExcluded = !ProtectedAppPolicy.isNonExcludable(context, pkg) &&
+            (prefs.excludedPackages.contains(pkg) || pkg == SELF_PACKAGE)
 
         val decision = decisionEngine.evaluate(
             result = result,
@@ -131,6 +151,12 @@ object ProtectionCoordinator {
 
         if (decision.shouldShowOverlay && overlayEnabledByBehavior) {
             activeProtectedPackage = pkg
+            if (result.windowId >= 0) {
+                activeProtectedWindowId = result.windowId
+            }
+            if (decision.directive == DecisionDirective.TRIGGER_PROTECTION) {
+                activeTriggerModelVersion = result.modelVersion
+            }
             activeProtectedAppLabel = appLabel.ifBlank { pkg }
             activeTriggerCategory = decision.triggerCategory
             activeConfidence = decision.rawConfidence
@@ -183,7 +209,7 @@ object ProtectionCoordinator {
             }
         } else if (decision.shouldHideOverlay &&
             activeInterventionSource == InterventionSource.VISUAL_CONTENT &&
-            overlayController?.isVisible() != true
+            overlayController?.isVisible() == true
         ) {
             if (decision.directive == DecisionDirective.CLEAR_PROTECTION) {
                 overlayController?.fadeOutProtection()
@@ -250,26 +276,24 @@ object ProtectionCoordinator {
 
     fun onScreenTurnedOff(context: Context) {
         init(context)
-        // Keep an active unbypassable Cool-Off session locked across screen lock/unlock
-        if (overlayController?.isInInteractiveBreakOrCoolOff() == true) {
+        // Keep BOTH an active Cool-Off session AND an active Protective Shield locked across
+        // device sleep/lock/unlock so sleeping the phone never dismisses protection.
+        if (overlayController?.isVisible() == true ||
+            overlayController?.isInInteractiveBreakOrCoolOff() == true
+        ) {
             return
         }
-        val wasVisible = overlayController?.isVisible() == true
-        overlayController?.hideProtection()
         decisionEngine.resetAll()
         clearActiveMetadata()
-        if (wasVisible) {
-            LocalStorage.appendActivityLog(
-                context,
-                ActivityLogRecord(
-                    type = "SERVICE_STATE",
-                    title = "Protective Overlay Cleared on Screen Off",
-                    detail = "Device screen turned off; removed active overlay and reset transient protection state.",
-                    packageName = ScreenGuardAccessibilityService.currentForegroundPackage
-                )
-            )
-        }
         EventBridge.emitProtectionStateChanged(getActivitySummary(context))
+    }
+
+    fun onUserUnlocked(context: Context) {
+        init(context)
+        if (overlayController?.isVisible() == true) {
+            overlayController?.ensureVisibleOnUnlock()
+            EventBridge.emitProtectionStateChanged(getActivitySummary(context))
+        }
     }
 
     fun onProtectionPaused(context: Context) {
@@ -528,6 +552,47 @@ object ProtectionCoordinator {
                 context = context,
                 durationMinutes = requestedDurationMinutes,
                 forceNewSession = forceNewSession
+            )
+        }
+    }
+
+    /**
+     * Launches the mandatory 5-minute Cool-Off Room before pausing protection or
+     * unlocking Uninstall Protection (when Lock for Life is not enabled).
+     */
+    fun openPauseUnlockCoolOffGateOverlay(
+        context: Context,
+        purpose: String
+    ) {
+        init(context)
+        CoolOffGateManager.setGatePurpose(context, purpose)
+        val canAttachOverlay = ScreenGuardAccessibilityService.getActiveInstance() != null ||
+            (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M &&
+                android.provider.Settings.canDrawOverlays(context))
+        if (canAttachOverlay) {
+            suppressHideOnAppSwitchUntilMs = System.currentTimeMillis() + 2000L
+            overlayController?.showInOverlayCoolOffSession(
+                durationMinutes = CoolOffGateManager.REQUIRED_COOL_OFF_MINUTES,
+                forceNew = true,
+                isPauseUnlockGate = true,
+                onCancelGate = {
+                    clearActiveMetadata()
+                    EventBridge.emitProtectionStateChanged(getActivitySummary(context))
+                    EventBridge.emitAccountabilityStatus(AccountabilityManager.getStatus(context))
+                },
+                onFinishedAndClose = {
+                    clearActiveMetadata()
+                    EventBridge.emitProtectionStateChanged(getActivitySummary(context))
+                    EventBridge.emitAccountabilityStatus(AccountabilityManager.getStatus(context))
+                }
+            )
+            EventBridge.emitProtectionStateChanged(getActivitySummary(context))
+        } else {
+            CoolOffActivity.launch(
+                context = context,
+                durationMinutes = CoolOffGateManager.REQUIRED_COOL_OFF_MINUTES,
+                forceNewSession = true,
+                isPauseUnlockGate = true
             )
         }
     }
@@ -821,6 +886,8 @@ object ProtectionCoordinator {
 
     private fun clearActiveMetadata() {
         activeProtectedPackage = "None"
+        activeProtectedWindowId = -1
+        activeTriggerModelVersion = ""
         activeProtectedAppLabel = "None"
         activeTriggerCategory = "NONE"
         activeConfidence = 0f

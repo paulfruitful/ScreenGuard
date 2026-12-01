@@ -37,6 +37,73 @@ function avatarColor(packageName: string): string {
   return AVATAR_COLORS[hash % AVATAR_COLORS.length];
 }
 
+const ALWAYS_PROTECTED_PACKAGES = new Set([
+  'com.reddit.frontpage',
+  'com.andrewshu.android.reddit',
+  'ml.docilealligator.infinityforreddit',
+  'com.rubenmayayo.reddit',
+  'free.reddit.news',
+  'reddit.news',
+  'com.laurencedawson.reddit_sync',
+  'com.laurencedawson.reddit_sync.pro',
+  'com.onelouder.baconreader',
+  'com.twitter.android',
+  'com.twitter.android.lite',
+  'org.telegram.messenger',
+  'org.telegram.messenger.web',
+  'org.thunderdog.challegram',
+  'org.telegram.plus',
+  'tw.nekomimi.nekogram',
+  'nekox.messenger',
+  'com.android.chrome',
+  'com.chrome.beta',
+  'com.chrome.dev',
+  'com.chrome.canary',
+  'org.mozilla.firefox',
+  'org.mozilla.firefox_beta',
+  'org.mozilla.fenix',
+  'org.mozilla.focus',
+  'com.microsoft.emmx',
+  'com.opera.browser',
+  'com.opera.mini.native',
+  'com.opera.gx',
+  'com.opera.touch',
+  'com.brave.browser',
+  'com.duckduckgo.mobile.android',
+  'com.sec.android.app.sbrowser',
+  'com.ucmobile.intl',
+  'com.kiwibrowser.browser',
+  'com.vivaldi.browser',
+  'com.yandex.browser',
+  'org.torproject.torbrowser',
+  'com.mi.globalbrowser',
+  'com.android.browser',
+  'com.heytap.browser',
+  'com.vivo.browser',
+  'com.huawei.browser',
+]);
+
+function isProtectedApp(app: InstalledApp): boolean {
+  if (app.isProtected) {
+    return true;
+  }
+  const pkg = app.packageName.trim().toLowerCase();
+  return (
+    ALWAYS_PROTECTED_PACKAGES.has(pkg) ||
+    pkg.includes('browser') ||
+    pkg.includes('.chrome')
+  );
+}
+
+function isProtectedPackageName(packageName: string): boolean {
+  const pkg = packageName.trim().toLowerCase();
+  return (
+    ALWAYS_PROTECTED_PACKAGES.has(pkg) ||
+    pkg.includes('browser') ||
+    pkg.includes('.chrome')
+  );
+}
+
 function initial(label: string): string {
   return (label.trim()[0] || '?').toUpperCase();
 }
@@ -52,6 +119,7 @@ export function ExcludedAppsScreen({
   const [query, setQuery] = useState('');
   const [showSystem, setShowSystem] = useState(false);
   const [customPackage, setCustomPackage] = useState('');
+  const [manualError, setManualError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -103,6 +171,9 @@ export function ExcludedAppsScreen({
   };
 
   const toggleApp = async (app: InstalledApp) => {
+    if (isProtectedApp(app)) {
+      return;
+    }
     const pkg = app.packageName.toLowerCase();
     const next = excludedSet.has(pkg)
       ? excludedPackages.filter(item => item.toLowerCase() !== pkg)
@@ -115,6 +186,11 @@ export function ExcludedAppsScreen({
     if (!pkg || pkg.includes(' ')) {
       return;
     }
+    if (isProtectedPackageName(pkg)) {
+      setManualError('Reddit, X, Telegram, Chrome, and browsers cannot be excluded.');
+      return;
+    }
+    setManualError(null);
     if (!excludedSet.has(pkg)) {
       await update([...excludedPackages, pkg]);
     }
@@ -122,12 +198,17 @@ export function ExcludedAppsScreen({
   };
 
   const renderApp = ({item}: {item: InstalledApp}) => {
-    const isExcluded = excludedSet.has(item.packageName.toLowerCase());
+    const protectedApp = isProtectedApp(item);
+    const isExcluded = !protectedApp && excludedSet.has(item.packageName.toLowerCase());
     return (
       <Pressable
-        disabled={busy}
+        disabled={busy || protectedApp}
         onPress={() => toggleApp(item)}
-        style={[styles.row, isExcluded && styles.rowExcluded]}>
+        style={[
+          styles.row,
+          isExcluded && styles.rowExcluded,
+          protectedApp && styles.rowProtected,
+        ]}>
         <View
           style={[
             styles.avatar,
@@ -143,9 +224,15 @@ export function ExcludedAppsScreen({
             {item.packageName}
           </Text>
         </View>
-        <View style={[styles.check, isExcluded && styles.checkActive]}>
-          {isExcluded ? <Text style={styles.checkMark}>✓</Text> : null}
-        </View>
+        {protectedApp ? (
+          <View style={styles.protectedPill}>
+            <Text style={styles.protectedPillText}>Always Protected</Text>
+          </View>
+        ) : (
+          <View style={[styles.check, isExcluded && styles.checkActive]}>
+            {isExcluded ? <Text style={styles.checkMark}>✓</Text> : null}
+          </View>
+        )}
       </Pressable>
     );
   };
@@ -231,7 +318,10 @@ export function ExcludedAppsScreen({
         <View style={styles.manualRow}>
           <TextInput
             value={customPackage}
-            onChangeText={setCustomPackage}
+            onChangeText={text => {
+              setCustomPackage(text);
+              if (manualError) setManualError(null);
+            }}
             placeholder="com.example.app"
             placeholderTextColor={colors.textMuted}
             autoCapitalize="none"
@@ -249,6 +339,9 @@ export function ExcludedAppsScreen({
             <Text style={styles.manualButtonText}>Add</Text>
           </Pressable>
         </View>
+        {manualError ? (
+          <Text style={styles.manualErrorText}>{manualError}</Text>
+        ) : null}
         <Text style={styles.manualHint}>
           Useful for work-profile or hidden apps that cannot be listed.
         </Text>
@@ -340,6 +433,24 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.border,
   },
   rowExcluded: {backgroundColor: colors.successSoft},
+  rowProtected: {opacity: 0.72},
+  protectedPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.royalBlueHalo,
+  },
+  protectedPillText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: colors.royalBlue,
+  },
+  manualErrorText: {
+    marginTop: 6,
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: colors.danger,
+  },
   avatar: {
     width: 36,
     height: 36,

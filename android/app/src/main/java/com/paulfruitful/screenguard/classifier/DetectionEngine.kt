@@ -246,10 +246,26 @@ object DetectionEngine {
                             tag.startsWith("safe:animal") || tag.startsWith("safe:wildlife")
                     }
                     val targetSceneBmp = centerCrop ?: downsampledBitmap
-                    val sceneEvidence = NonSexualSceneVerifier.verify(
+                    var sceneEvidence = NonSexualSceneVerifier.verify(
                         bitmap = targetSceneBmp,
                         hasPetOrAnimalTextHint = hasAnimalTextHint
                     )
+                    // Layered full-frame fallback: if the center crop zoomed into skin/background
+                    // and didn't confirm a non-sexual scene, check the full downsampled frame too
+                    // so off-center pets, food, vehicles, landscapes, or UI screens still veto.
+                    if (!sceneEvidence.isConfirmedNonSexualScene &&
+                        centerCrop != null &&
+                        targetSceneBmp !== downsampledBitmap &&
+                        !downsampledBitmap.isRecycled
+                    ) {
+                        val fullFrameScene = NonSexualSceneVerifier.verify(
+                            bitmap = downsampledBitmap,
+                            hasPetOrAnimalTextHint = hasAnimalTextHint
+                        )
+                        if (fullFrameScene.isConfirmedNonSexualScene) {
+                            sceneEvidence = fullFrameScene
+                        }
+                    }
                     baseCtx.copy(nonSexualScene = sceneEvidence)
                 } else {
                     baseCtx

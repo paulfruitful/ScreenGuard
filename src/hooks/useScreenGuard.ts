@@ -345,24 +345,74 @@ export function useScreenGuard() {
     }
   }, [refreshAll]);
 
+  const openPauseUnlockCoolOffGate = useCallback(
+    async (
+      purpose: 'PAUSE_PROTECTION' | 'UNLOCK_PROTECTION' = 'PAUSE_PROTECTION',
+    ) => {
+      try {
+        setLastError(null);
+        return await ScreenGuardNative.openPauseUnlockCoolOffGate(purpose);
+      } catch (err: unknown) {
+        setLastError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to open 5-minute Cool-Off Room',
+        );
+        return false;
+      }
+    },
+    [],
+  );
+
   const toggleProtection = useCallback(
     async (enabled: boolean) => {
+      if (!enabled) {
+        if (accountability.lockForLife) {
+          setLastError(
+            'Lock for Life is active. Protection cannot be paused.',
+          );
+          return;
+        }
+        if (accountability.active) {
+          setLastError(
+            'Uninstall Protection is active. Unlock it in the Protect tab first.',
+          );
+          return;
+        }
+        if (!accountability.coolOffGateUnlocked) {
+          await openPauseUnlockCoolOffGate('PAUSE_PROTECTION');
+          return;
+        }
+      }
       try {
         const updatedStatus =
           await ScreenGuardNative.setProtectionEnabled(enabled);
         setStatus(updatedStatus);
         setPreferences(prev => ({...prev, protectionEnabled: enabled}));
-        const logs = await ScreenGuardNative.getActivityLogs(120);
+        const [logs, latestAcc] = await Promise.all([
+          ScreenGuardNative.getActivityLogs(120),
+          ScreenGuardNative.getAccountabilityStatus(),
+        ]);
         setActivityLogs(logs);
+        setAccountability(latestAcc);
       } catch (err: unknown) {
-        setLastError(
+        const msg =
           err instanceof Error
             ? err.message
-            : 'Unable to update protection state',
-        );
+            : 'Unable to update protection state';
+        if (!enabled && msg.includes('Wait 5 minutes')) {
+          await openPauseUnlockCoolOffGate('PAUSE_PROTECTION');
+          return;
+        }
+        setLastError(msg);
       }
     },
-    [],
+    [
+      accountability.active,
+      accountability.coolOffGateUnlocked,
+      accountability.lockForLife,
+      openPauseUnlockCoolOffGate,
+    ],
   );
 
   const updatePreferences = useCallback(
@@ -903,6 +953,7 @@ export function useScreenGuard() {
     cancelAccountabilityDeactivation,
     confirmAccountabilityDeactivation,
     setAccountabilityPin,
+    openPauseUnlockCoolOffGate,
     activateDeviceAdmin,
     openDeviceAdminSettings,
     deactivateDeviceAdmin,

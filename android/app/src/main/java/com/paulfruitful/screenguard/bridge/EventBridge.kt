@@ -156,6 +156,9 @@ object EventBridge {
     fun accountabilityStatusToWritableMap(status: AccountabilityStatus): WritableMap =
         Arguments.createMap().apply {
             putBoolean("active", status.active)
+            putBoolean("lockForLife", status.lockForLife)
+            putBoolean("coolOffGateUnlocked", status.coolOffGateUnlocked)
+            putDouble("coolOffGateRemainingMs", status.coolOffGateRemainingMs.toDouble())
             putString("mode", status.mode)
             putString("durationType", status.durationType)
             putInt("commitmentDays", status.commitmentDays)

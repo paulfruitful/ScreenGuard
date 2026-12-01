@@ -23,6 +23,7 @@ interface Props {
   onConfirmDeactivation: (
     secret: string,
   ) => Promise<AccountabilityStatus | null>;
+  onOpenCoolOffGate: () => Promise<boolean>;
   onActivateAdmin: () => Promise<boolean>;
   onOpenAdminSettings: () => void;
   onDeactivateAdmin: () => Promise<boolean>;
@@ -48,11 +49,14 @@ export function UninstallProtectionScreen({
   status,
   onEnable,
   onConfirmDeactivation,
+  onOpenCoolOffGate,
   onActivateAdmin,
   onOpenAdminSettings,
   onDeactivateAdmin,
   onRefresh,
 }: Props) {
+  const [lockMode, setLockMode] = useState<'PIN' | 'LIFE'>('PIN');
+  const [confirmLifeChecked, setConfirmLifeChecked] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [pinConfirm, setPinConfirm] = useState('');
   const [unlockInput, setUnlockInput] = useState('');
@@ -61,6 +65,8 @@ export function UninstallProtectionScreen({
   const [busy, setBusy] = useState(false);
 
   const isLocked = status.active;
+  const isLockedForLife = Boolean(status.active && status.lockForLife);
+  const coolOffGateUnlocked = Boolean(status.coolOffGateUnlocked);
   const isAdminActive = status.deviceAdminActive;
 
   const runAction = async <T,>(action: () => Promise<T>): Promise<T | null> => {
@@ -77,6 +83,33 @@ export function UninstallProtectionScreen({
   };
 
   const handleEnableLock = async () => {
+    if (lockMode === 'LIFE') {
+      if (!confirmLifeChecked) {
+        setFormError(
+          'Confirm that you understand Lock for Life uses an unrecoverable random password.',
+        );
+        return;
+      }
+      const result = await runAction(() =>
+        onEnable({
+          durationType: 'LOCK_FOR_LIFE',
+          customDays: 36500,
+          pin: '',
+          coolingOffMinutes: 0,
+          lockForLife: true,
+        }),
+      );
+      if (result) {
+        setSavedCode(null);
+        setConfirmLifeChecked(false);
+        onRefresh();
+        if (!isAdminActive) {
+          await onActivateAdmin();
+        }
+      }
+      return;
+    }
+
     const trimmed = pinInput.trim();
     if (trimmed.length < 4 || !/^\d+$/.test(trimmed)) {
       setFormError('Enter a 4–8 digit Lock PIN.');
@@ -93,6 +126,7 @@ export function UninstallProtectionScreen({
         customDays: 365,
         pin: trimmed,
         coolingOffMinutes: 0,
+        lockForLife: false,
       }),
     );
 
@@ -108,6 +142,14 @@ export function UninstallProtectionScreen({
   };
 
   const handleUnlock = async () => {
+    if (isLockedForLife) {
+      setFormError('Lock for Life cannot be unlocked.');
+      return;
+    }
+    if (!coolOffGateUnlocked) {
+      await runAction(() => onOpenCoolOffGate());
+      return;
+    }
     const trimmed = unlockInput.trim();
     if (!trimmed) {
       setFormError('Enter your Lock PIN or recovery code.');
@@ -154,18 +196,30 @@ export function UninstallProtectionScreen({
                   styles.statusBadgeText,
                   isLocked ? styles.badgeTextLocked : styles.badgeTextUnlocked,
                 ]}>
-                {isLocked ? 'LOCKED' : 'OFF'}
+                {isLockedForLife
+                  ? 'LOCKED FOR LIFE'
+                  : isLocked
+                  ? 'LOCKED'
+                  : 'OFF'}
               </Text>
             </View>
           </View>
 
           <GuardItem
             active={isLocked}
-            label="Visual protection cannot be paused without PIN"
+            label={
+              isLockedForLife
+                ? 'Visual protection permanently locked (random password)'
+                : 'Visual protection cannot be paused without 5m Cool Room + PIN'
+            }
           />
           <GuardItem
             active={isLocked}
-            label="DNS content filter cannot be stopped without PIN"
+            label={
+              isLockedForLife
+                ? 'DNS content filter permanently locked (random password)'
+                : 'DNS content filter cannot be stopped without PIN'
+            }
           />
           <GuardItem
             active={isAdminActive}
@@ -174,47 +228,147 @@ export function UninstallProtectionScreen({
 
           {!isLocked ? (
             <View style={styles.formSection}>
-              <Text style={styles.tipText}>
-                Tip: For the strongest relapse protection, let a trusted friend
-                or accountability partner choose this PIN for you.
-              </Text>
+              <View style={styles.modeRow}>
+                <Pressable
+                  onPress={() => {
+                    setLockMode('PIN');
+                    setFormError(null);
+                  }}
+                  style={[
+                    styles.modePill,
+                    lockMode === 'PIN' && styles.modePillActive,
+                  ]}>
+                  <Text
+                    style={[
+                      styles.modePillText,
+                      lockMode === 'PIN' && styles.modePillTextActive,
+                    ]}>
+                    PIN + 5m Cool Room
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    setLockMode('LIFE');
+                    setFormError(null);
+                  }}
+                  style={[
+                    styles.modePill,
+                    lockMode === 'LIFE' && styles.modePillLifeActive,
+                  ]}>
+                  <Text
+                    style={[
+                      styles.modePillText,
+                      lockMode === 'LIFE' && styles.modePillTextActive,
+                    ]}>
+                    Lock for Life
+                  </Text>
+                </Pressable>
+              </View>
 
-              <Text style={styles.fieldLabel}>Lock PIN (4–8 digits)</Text>
-              <TextInput
-                value={pinInput}
-                onChangeText={setPinInput}
-                keyboardType="number-pad"
-                maxLength={8}
-                secureTextEntry
-                placeholder="Enter Lock PIN"
-                placeholderTextColor={colors.textMuted}
-                style={styles.textInput}
-              />
+              {lockMode === 'LIFE' ? (
+                <>
+                  <View style={styles.lifeWarningBox}>
+                    <Text style={styles.lifeWarningTitle}>
+                      Unrecoverable Random Password
+                    </Text>
+                    <Text style={styles.lifeWarningText}>
+                      Screen Guard will generate a random 24-character password
+                      and discard it immediately. You will NOT be able to
+                      unlock Uninstall Protection, Pause Protection, or stop the
+                      DNS Filter during moments of temptation.
+                    </Text>
+                  </View>
 
-              <Text style={styles.fieldLabel}>Confirm Lock PIN</Text>
-              <TextInput
-                value={pinConfirm}
-                onChangeText={setPinConfirm}
-                keyboardType="number-pad"
-                maxLength={8}
-                secureTextEntry
-                placeholder="Re-enter Lock PIN"
-                placeholderTextColor={colors.textMuted}
-                style={styles.textInput}
-              />
+                  <Pressable
+                    onPress={() => setConfirmLifeChecked(prev => !prev)}
+                    style={styles.confirmCheckRow}>
+                    <View
+                      style={[
+                        styles.confirmBox,
+                        confirmLifeChecked && styles.confirmBoxChecked,
+                      ]}>
+                      {confirmLifeChecked ? (
+                        <Text style={styles.confirmBoxMark}>✓</Text>
+                      ) : null}
+                    </View>
+                    <Text style={styles.confirmCheckLabel}>
+                      I understand this random password is never shown and cannot
+                      be recovered.
+                    </Text>
+                  </Pressable>
 
-              {formError ? (
-                <Text style={styles.errorText}>{formError}</Text>
-              ) : null}
+                  {formError ? (
+                    <Text style={styles.errorText}>{formError}</Text>
+                  ) : null}
 
-              <Pressable
-                disabled={busy}
-                onPress={handleEnableLock}
-                style={[styles.primaryButton, busy && styles.disabled]}>
-                <Text style={styles.primaryButtonText}>
-                  Enable Uninstall Protection
+                  <Pressable
+                    disabled={busy}
+                    onPress={handleEnableLock}
+                    style={[styles.lifeButton, busy && styles.disabled]}>
+                    <Text style={styles.primaryButtonText}>
+                      Activate Lock for Life
+                    </Text>
+                  </Pressable>
+                </>
+              ) : (
+                <>
+                  <Text style={styles.tipText}>
+                    Tip: For stronger relapse protection, let a trusted friend
+                    choose this PIN. Unlocking also requires a 5-minute Cool-Off
+                    Room wait.
+                  </Text>
+
+                  <Text style={styles.fieldLabel}>Lock PIN (4–8 digits)</Text>
+                  <TextInput
+                    value={pinInput}
+                    onChangeText={setPinInput}
+                    keyboardType="number-pad"
+                    maxLength={8}
+                    secureTextEntry
+                    placeholder="Enter Lock PIN"
+                    placeholderTextColor={colors.textMuted}
+                    style={styles.textInput}
+                  />
+
+                  <Text style={styles.fieldLabel}>Confirm Lock PIN</Text>
+                  <TextInput
+                    value={pinConfirm}
+                    onChangeText={setPinConfirm}
+                    keyboardType="number-pad"
+                    maxLength={8}
+                    secureTextEntry
+                    placeholder="Re-enter Lock PIN"
+                    placeholderTextColor={colors.textMuted}
+                    style={styles.textInput}
+                  />
+
+                  {formError ? (
+                    <Text style={styles.errorText}>{formError}</Text>
+                  ) : null}
+
+                  <Pressable
+                    disabled={busy}
+                    onPress={handleEnableLock}
+                    style={[styles.primaryButton, busy && styles.disabled]}>
+                    <Text style={styles.primaryButtonText}>
+                      Enable Uninstall Protection
+                    </Text>
+                  </Pressable>
+                </>
+              )}
+            </View>
+          ) : isLockedForLife ? (
+            <View style={styles.formSection}>
+              <View style={styles.lifeLockedBox}>
+                <Text style={styles.lifeLockedTitle}>
+                  Permanently Locked for Life
                 </Text>
-              </Pressable>
+                <Text style={styles.lifeLockedText}>
+                  Uninstall Protection, Pause Protection, and DNS Content Filter
+                  are locked with a randomly generated unrecoverable password so
+                  they cannot be turned off in a moment of temptation.
+                </Text>
+              </View>
             </View>
           ) : (
             <View style={styles.formSection}>
@@ -234,16 +388,51 @@ export function UninstallProtectionScreen({
                 </View>
               ) : null}
 
+              <View
+                style={[
+                  styles.gateBox,
+                  coolOffGateUnlocked && styles.gateBoxReady,
+                ]}>
+                <Text style={styles.gateTitle}>
+                  {coolOffGateUnlocked
+                    ? '✓ Step 1 Complete: 5-Minute Cool-Off Finished'
+                    : 'Step 1: 5-Minute Cool-Off Room Required'}
+                </Text>
+                <Text style={styles.gateText}>
+                  {coolOffGateUnlocked
+                    ? 'You can now enter your Lock PIN or recovery code below to unlock.'
+                    : 'To protect against moments of temptation, you must wait 5 minutes in the Cool-Off Room before unlocking.'}
+                </Text>
+                {!coolOffGateUnlocked ? (
+                  <Pressable
+                    disabled={busy}
+                    onPress={() => void runAction(() => onOpenCoolOffGate())}
+                    style={[styles.primaryButton, busy && styles.disabled]}>
+                    <Text style={styles.primaryButtonText}>
+                      Enter 5-Minute Cool-Off Room
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+
               <Text style={styles.fieldLabel}>
-                Enter Lock PIN to unlock protection
+                Step 2: Enter Lock PIN to unlock protection
               </Text>
               <TextInput
                 value={unlockInput}
                 onChangeText={setUnlockInput}
                 secureTextEntry
-                placeholder="Lock PIN or recovery code"
+                editable={coolOffGateUnlocked}
+                placeholder={
+                  coolOffGateUnlocked
+                    ? 'Lock PIN or recovery code'
+                    : 'Complete 5-minute Cool-Off Room first'
+                }
                 placeholderTextColor={colors.textMuted}
-                style={styles.textInput}
+                style={[
+                  styles.textInput,
+                  !coolOffGateUnlocked && styles.disabled,
+                ]}
               />
 
               {formError ? (
@@ -251,9 +440,12 @@ export function UninstallProtectionScreen({
               ) : null}
 
               <Pressable
-                disabled={busy}
+                disabled={busy || !coolOffGateUnlocked}
                 onPress={handleUnlock}
-                style={[styles.unlockButton, busy && styles.disabled]}>
+                style={[
+                  styles.unlockButton,
+                  (busy || !coolOffGateUnlocked) && styles.disabled,
+                ]}>
                 <Text style={styles.unlockButtonText}>Unlock Protection</Text>
               </Pressable>
             </View>
@@ -543,5 +735,131 @@ const styles = StyleSheet.create({
   },
   disabled: {
     opacity: 0.55,
+  },
+  modeRow: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+    marginBottom: spacing.md,
+  },
+  modePill: {
+    flex: 1,
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.surfaceSubtle,
+    alignItems: 'center',
+  },
+  modePillActive: {
+    backgroundColor: colors.royalBlue,
+    borderColor: colors.royalBlue,
+  },
+  modePillLifeActive: {
+    backgroundColor: '#7F1D1D',
+    borderColor: '#7F1D1D',
+  },
+  modePillText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  modePillTextActive: {
+    color: '#FFFFFF',
+  },
+  lifeWarningBox: {
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+  },
+  lifeWarningTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: '#991B1B',
+    marginBottom: 4,
+  },
+  lifeWarningText: {
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: '#7F1D1D',
+  },
+  confirmCheckRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.sm,
+    marginBottom: spacing.md,
+  },
+  confirmBox: {
+    width: 20,
+    height: 20,
+    borderRadius: 5,
+    borderWidth: 2,
+    borderColor: colors.borderStrong,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 2,
+  },
+  confirmBoxChecked: {
+    backgroundColor: '#7F1D1D',
+    borderColor: '#7F1D1D',
+  },
+  confirmBoxMark: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  confirmCheckLabel: {
+    flex: 1,
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: colors.textPrimary,
+    fontWeight: '600',
+  },
+  lifeButton: {
+    backgroundColor: '#7F1D1D',
+    borderRadius: radius.pill,
+    paddingVertical: 13,
+    alignItems: 'center',
+    marginTop: spacing.xs,
+  },
+  lifeLockedBox: {
+    backgroundColor: colors.royalBlueHalo,
+    borderRadius: radius.md,
+    padding: spacing.md,
+  },
+  lifeLockedTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: colors.royalBlue,
+    marginBottom: 4,
+  },
+  lifeLockedText: {
+    fontSize: 13,
+    lineHeight: 19,
+    color: colors.textPrimary,
+  },
+  gateBox: {
+    backgroundColor: colors.warningSoft,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+    gap: spacing.xs,
+  },
+  gateBoxReady: {
+    backgroundColor: colors.successSoft,
+  },
+  gateTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  gateText: {
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: colors.textSecondary,
+    marginBottom: 4,
   },
 });

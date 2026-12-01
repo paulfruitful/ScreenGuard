@@ -43,6 +43,8 @@ interface OverlayController {
     fun showInOverlayCoolOffSession(
         durationMinutes: Int?,
         forceNew: Boolean,
+        isPauseUnlockGate: Boolean = false,
+        onCancelGate: (() -> Unit)? = null,
         onFinishedAndClose: () -> Unit
     )
     fun isInInteractiveBreakOrCoolOff(): Boolean
@@ -50,6 +52,7 @@ interface OverlayController {
     fun fadeOutProtection()
     fun setTemporarilyTransparentForProbe(transparent: Boolean)
     fun updateProtection(reason: ProtectionReason)
+    fun ensureVisibleOnUnlock()
     fun isVisible(): Boolean
     fun onConfigurationChanged(newConfig: Configuration?)
     fun getLastError(): String
@@ -172,6 +175,8 @@ class ScreenGuardOverlayController(
     override fun showInOverlayCoolOffSession(
         durationMinutes: Int?,
         forceNew: Boolean,
+        isPauseUnlockGate: Boolean,
+        onCancelGate: (() -> Unit)?,
         onFinishedAndClose: () -> Unit
     ) {
         runOnMain {
@@ -185,6 +190,12 @@ class ScreenGuardOverlayController(
                 context = root.context,
                 durationMinutes = durationMinutes,
                 forceNew = forceNew,
+                isPauseUnlockGate = isPauseUnlockGate,
+                onCancelGateWithoutUnlock = {
+                    clearCustomModeLocked()
+                    detachOverlayInternal()
+                    (onCancelGate ?: onFinishedAndClose).invoke()
+                },
                 onSessionFinishedAndClose = {
                     clearCustomModeLocked()
                     detachOverlayInternal()
@@ -247,6 +258,29 @@ class ScreenGuardOverlayController(
                 bindReasonToViews(reason)
             } else {
                 attachOverlayInternal(reason)
+            }
+        }
+    }
+
+    override fun ensureVisibleOnUnlock() {
+        runOnMain {
+            val view = rootOverlayView
+            if (isOverlayAttached && view != null) {
+                if (view.isAttachedToWindow) {
+                    view.animate()?.cancel()
+                    view.alpha = 1f
+                    view.visibility = View.VISIBLE
+                    if (!inBreakOrCoolOffMode) {
+                        currentReason?.let { bindReasonToViews(it) }
+                    }
+                    return@runOnMain
+                }
+                // OS detached window during sleep; re-attach immediately
+                isOverlayAttached = false
+                rootOverlayView = null
+            }
+            if (!inBreakOrCoolOffMode) {
+                currentReason?.let { attachOverlayInternal(it) }
             }
         }
     }

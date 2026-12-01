@@ -23,6 +23,8 @@ import {getFriendlyAppName} from '../utils/friendlyFormat';
 interface SettingsScreenProps {
   preferences: UserPreferences;
   protectionLocked: boolean;
+  lockForLife?: boolean;
+  coolOffGateUnlocked?: boolean;
   appUpdate: AppUpdateInfo | null;
   isCheckingUpdate: boolean;
   isDownloadingUpdate: boolean;
@@ -43,6 +45,8 @@ interface SettingsScreenProps {
 export function SettingsScreen({
   preferences,
   protectionLocked,
+  lockForLife = false,
+  coolOffGateUnlocked = false,
   appUpdate,
   isCheckingUpdate,
   isDownloadingUpdate,
@@ -169,14 +173,20 @@ export function SettingsScreen({
             <View style={styles.switchTextCol}>
               <Text style={styles.rowTitle}>Screen Guard Protection</Text>
               <Text style={styles.rowSubtitle}>
-                {protectionLocked
-                  ? 'Locked by Uninstall Protection. Unlock with your PIN in the Protect tab to change.'
+                {lockForLife
+                  ? 'Locked for Life with a random unrecoverable password. Protection cannot be paused.'
+                  : protectionLocked
+                  ? 'Locked by Uninstall Protection. Unlock in the Protect tab (5-minute Cool Room + PIN required).'
+                  : preferences.protectionEnabled && !coolOffGateUnlocked
+                  ? 'Turning this off opens a 5-minute Cool-Off Room first to prevent impulsive pausing.'
+                  : preferences.protectionEnabled && coolOffGateUnlocked
+                  ? '5-minute Cool-Off complete. You can pause protection now.'
                   : 'Automatically hide explicit and inappropriate content across all your apps in Strict mode.'}
               </Text>
             </View>
             <Switch
               value={preferences.protectionEnabled}
-              disabled={protectionLocked && preferences.protectionEnabled}
+              disabled={(protectionLocked || lockForLife) && preferences.protectionEnabled}
               onValueChange={val => onToggleProtection(val)}
               trackColor={{false: colors.borderStrong, true: colors.royalBlue}}
               thumbColor="#FFFFFF"

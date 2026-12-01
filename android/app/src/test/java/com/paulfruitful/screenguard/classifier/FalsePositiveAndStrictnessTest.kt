@@ -1,5 +1,6 @@
 package com.paulfruitful.screenguard.classifier
 
+import com.paulfruitful.screenguard.accessibility.ActiveWindowResolver
 import com.paulfruitful.screenguard.accessibility.ScreenTextContextAnalyzer
 import com.paulfruitful.screenguard.multimodal.AdultAccountDirectory
 import com.paulfruitful.screenguard.multimodal.AudioPlaybackEvidence
@@ -13,6 +14,7 @@ import com.paulfruitful.screenguard.multimodal.OnDeviceNlpContextClassifier
 import com.paulfruitful.screenguard.multimodal.VisualEvidence
 import com.paulfruitful.screenguard.protection.DecisionDirective
 import com.paulfruitful.screenguard.protection.OverlayState
+import com.paulfruitful.screenguard.protection.ProtectedAppPolicy
 import com.paulfruitful.screenguard.protection.ProtectionDecisionEngine
 import com.paulfruitful.screenguard.protection.ProtectionPolicyConfig
 import com.paulfruitful.screenguard.protection.ProtectionSensitivityMode
@@ -603,5 +605,108 @@ class FalsePositiveAndStrictnessTest {
         } finally {
             AdultAccountDirectory.setCustomBlockedEntriesForTests(emptyList())
         }
+    }
+
+    @Test
+    fun behindProtectionVerification_recoversWhenSafeFramesConfirmedAndHoldsOnExplicit() {
+        val engine = ProtectionDecisionEngine()
+        val policy = strictPolicy().copy(minDisplayDurationMs = 0L, recoverySafeFramesRequired = 2)
+        val pkg = "com.twitter.android"
+
+        val explicitFrame = ClassificationResult(
+            scores = mapOf("EXPLICIT" to 0.90f),
+            predictedCategory = ContentCategory.EXPLICIT.name,
+            confidence = 0.90f,
+            pornScore = 0.90f,
+            explicitScore = 0.90f,
+            isExplicit = true,
+            processingDurationMs = 1L,
+            modelVersion = "test-model",
+            successful = true,
+            packageName = pkg
+        )
+        val safeFrame = ClassificationResult(
+            scores = mapOf("NON_EXPLICIT" to 0.92f),
+            predictedCategory = ContentCategory.NON_EXPLICIT.name,
+            confidence = 0.92f,
+            safeScore = 0.92f,
+            isExplicit = false,
+            processingDurationMs = 1L,
+            modelVersion = "test-model",
+            successful = true,
+            packageName = pkg
+        )
+
+        // 1. Trigger protection with 2 explicit frames
+        val p1 = engine.evaluate(explicitFrame, pkg, protectionEnabled = true, isExcludedPackage = false, policy = policy)
+        assertEquals(OverlayState.PENDING, p1.targetOverlayState)
+        val p2 = engine.evaluate(explicitFrame, pkg, protectionEnabled = true, isExcludedPackage = false, policy = policy)
+        assertEquals(DecisionDirective.TRIGGER_PROTECTION, p2.directive)
+        assertTrue(p2.shouldShowOverlay)
+
+        // 2. First safe check behind protection enters RECOVERING (does not hide yet)
+        val r1 = engine.evaluate(safeFrame, pkg, protectionEnabled = true, isExcludedPackage = false, policy = policy)
+        assertEquals(DecisionDirective.ENTER_RECOVERING, r1.directive)
+        assertEquals(OverlayState.RECOVERING, r1.targetOverlayState)
+        assertFalse(r1.shouldHideOverlay)
+
+        // 3. If explicit content is still behind protection, recovery resets and stays PROTECTED
+        val hold = engine.evaluate(explicitFrame, pkg, protectionEnabled = true, isExcludedPackage = false, policy = policy)
+        assertEquals(DecisionDirective.MAINTAIN_PROTECTION, hold.directive)
+        assertEquals(OverlayState.PROTECTED, hold.targetOverlayState)
+        assertFalse(hold.shouldHideOverlay)
+
+        // 4. Two consecutive confirmed safe checks behind protection clear the overlay
+        val r2 = engine.evaluate(safeFrame, pkg, protectionEnabled = true, isExcludedPackage = false, policy = policy)
+        assertEquals(DecisionDirective.ENTER_RECOVERING, r2.directive)
+        val cleared = engine.evaluate(safeFrame, pkg, protectionEnabled = true, isExcludedPackage = false, policy = policy)
+        assertEquals(DecisionDirective.CLEAR_PROTECTION, cleared.directive)
+        assertEquals(OverlayState.HIDDEN, cleared.targetOverlayState)
+        assertTrue(cleared.shouldHideOverlay)
+    }
+
+    @Test
+    fun protectedAppPolicy_blocksRedditXTelegramChromeAndBrowsersFromExclusion() {
+        val mustNeverExclude = listOf(
+            "com.reddit.frontpage",
+            "com.twitter.android",
+            "org.telegram.messenger",
+            "org.thunderdog.challegram",
+            "com.android.chrome",
+            "org.mozilla.firefox",
+            "com.brave.browser",
+            "com.opera.browser",
+            "com.sec.android.app.sbrowser",
+            "com.custom.mini.browser"
+        )
+        for (pkg in mustNeverExclude) {
+            assertTrue("$pkg must be non-excludable", ProtectedAppPolicy.isNonExcludable(null, pkg))
+        }
+
+        assertFalse(ProtectedAppPolicy.isNonExcludable(null, "com.spotify.music"))
+        assertFalse(ProtectedAppPolicy.isNonExcludable(null, "com.google.android.calculator"))
+
+        val filtered = ProtectedAppPolicy.filterAllowedExclusions(
+            null,
+            setOf("com.reddit.frontpage", "com.twitter.android", "org.telegram.messenger", "com.android.chrome", "com.spotify.music")
+        )
+        assertEquals(setOf("com.spotify.music"), filtered)
+    }
+
+    @Test
+    fun lockscreenAndAodPackages_areIgnoredAsTransientSoShieldSurvivesSleepUnlock() {
+        val lockPackages = listOf(
+            "com.android.systemui",
+            "com.android.keyguard",
+            "com.miui.aod",
+            "com.miui.keyguard",
+            "com.samsung.android.app.aodservice",
+            "com.samsung.android.keyguard",
+            "com.oplus.keyguard"
+        )
+        for (pkg in lockPackages) {
+            assertTrue("$pkg must be ignored as transient overlay", ActiveWindowResolver.isTransientSystemOverlay(pkg))
+        }
+        assertFalse(ActiveWindowResolver.isTransientSystemOverlay("com.twitter.android"))
     }
 }

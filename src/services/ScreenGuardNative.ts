@@ -100,6 +100,7 @@ interface ScreenGuardNativeModuleSpec {
   getCoolOffConfig(): Promise<CoolOffConfig>;
   updateCoolOffConfig(patchJson: string): Promise<CoolOffConfig>;
   openCoolOffRoom(durationMinutes: number): Promise<boolean>;
+  openPauseUnlockCoolOffGate(purpose: string): Promise<boolean>;
   getDoomscrollConfig(): Promise<DoomscrollConfig>;
   updateDoomscrollConfig(patchJson: string): Promise<DoomscrollConfig>;
   getDoomscrollStatus(): Promise<DoomscrollLiveStatus>;
@@ -234,6 +235,9 @@ export const DEFAULT_STATUS: MonitoringStatus = {
 
 export const DEFAULT_ACCOUNTABILITY_STATUS: AccountabilityStatus = {
   active: false,
+  lockForLife: false,
+  coolOffGateUnlocked: false,
+  coolOffGateRemainingMs: 0,
   mode: 'OFF',
   durationType: 'NONE',
   commitmentDays: 0,
@@ -701,6 +705,13 @@ export const ScreenGuardNative = {
   async openCoolOffRoom(durationMinutes = 0): Promise<boolean> {
     const mod = ensureNativeModule();
     return mod.openCoolOffRoom(durationMinutes);
+  },
+
+  async openPauseUnlockCoolOffGate(
+    purpose: 'PAUSE_PROTECTION' | 'UNLOCK_PROTECTION' = 'PAUSE_PROTECTION',
+  ): Promise<boolean> {
+    const mod = ensureNativeModule();
+    return mod.openPauseUnlockCoolOffGate(purpose);
   },
 
   async getDoomscrollConfig(): Promise<DoomscrollConfig> {

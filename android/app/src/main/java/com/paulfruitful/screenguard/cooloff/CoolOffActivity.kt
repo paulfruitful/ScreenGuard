@@ -43,6 +43,7 @@ class CoolOffActivity : Activity() {
     companion object {
         const val EXTRA_DURATION_MINUTES = "extra_duration_minutes"
         const val EXTRA_FORCE_NEW_SESSION = "extra_force_new_session"
+        const val EXTRA_IS_PAUSE_UNLOCK_GATE = "extra_is_pause_unlock_gate"
 
         @Volatile
         var isCurrentlyForeground: Boolean = false
@@ -51,13 +52,15 @@ class CoolOffActivity : Activity() {
         fun launch(
             context: Context,
             durationMinutes: Int? = null,
-            forceNewSession: Boolean = false
+            forceNewSession: Boolean = false,
+            isPauseUnlockGate: Boolean = false
         ) {
             val intent = Intent(context, CoolOffActivity::class.java).apply {
                 if (durationMinutes != null) {
                     putExtra(EXTRA_DURATION_MINUTES, durationMinutes.coerceIn(1, 60))
                 }
                 putExtra(EXTRA_FORCE_NEW_SESSION, forceNewSession)
+                putExtra(EXTRA_IS_PAUSE_UNLOCK_GATE, isPauseUnlockGate)
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -188,8 +191,15 @@ class CoolOffActivity : Activity() {
             intent.getIntExtra(EXTRA_DURATION_MINUTES, CoolOffPolicyConfig.DEFAULT_SESSION_DURATION_MINUTES)
         } else null
         val forceNew = intent.getBooleanExtra(EXTRA_FORCE_NEW_SESSION, false)
+        val isPauseUnlockGate = intent.getBooleanExtra(EXTRA_IS_PAUSE_UNLOCK_GATE, false)
 
-        session = if (forceNew) {
+        session = if (isPauseUnlockGate) {
+            CoolOffSessionManager.startFreshSession(
+                context = this,
+                durationMinutes = CoolOffGateManager.REQUIRED_COOL_OFF_MINUTES,
+                isPauseUnlockGate = true
+            )
+        } else if (forceNew) {
             CoolOffSessionManager.startFreshSession(this, requestedDuration)
         } else {
             CoolOffSessionManager.getOrCreateSession(this, requestedDuration)

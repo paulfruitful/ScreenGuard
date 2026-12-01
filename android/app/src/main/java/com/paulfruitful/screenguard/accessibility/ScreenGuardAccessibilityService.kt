@@ -32,8 +32,12 @@ import com.paulfruitful.screenguard.multimodal.MultimodalEvidenceBundle
 import com.paulfruitful.screenguard.multimodal.MultimodalFusionEngine
 import com.paulfruitful.screenguard.multimodal.OcrFrameEvidence
 import com.paulfruitful.screenguard.multimodal.OnDeviceContextVerifier
+import com.paulfruitful.screenguard.multimodal.OnDeviceNlpContextClassifier
 import com.paulfruitful.screenguard.multimodal.VisualEvidence
+import com.paulfruitful.screenguard.protection.InterventionSource
+import com.paulfruitful.screenguard.protection.ProtectedAppPolicy
 import com.paulfruitful.screenguard.protection.ProtectionDecisionEngine
+import com.paulfruitful.screenguard.storage.UserPreferencesData
 import com.paulfruitful.screenguard.pipeline.FrameScheduler
 import com.paulfruitful.screenguard.pipeline.FrameTrace
 import com.paulfruitful.screenguard.pipeline.FrameTrigger
@@ -75,6 +79,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
     private lateinit var frameScheduler: FrameScheduler
     private var screenStateReceiverRegistered = false
     private var adaptiveWatchdogJob: Job? = null
+    private var behindProtectionVerifyJob: Job? = null
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -82,16 +87,29 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                 if (::frameScheduler.isInitialized) {
                     frameScheduler.stop()
                 }
+                behindProtectionVerifyJob?.cancel()
+                behindProtectionVerifyJob = null
                 if (::eventDebouncer.isInitialized) {
                     eventDebouncer.cancelAll()
                 }
                 ScreenshotProcessor.clearVolatileDebugPreview()
-                DetectionEngine.resetConfirmationState()
+                if (!ProtectionCoordinator.isOverlayVisible()) {
+                    DetectionEngine.resetConfirmationState()
+                }
                 ProtectionCoordinator.onScreenTurnedOff(applicationContext)
                 BehaviouralProtectionCoordinator.onScreenStateChanged(applicationContext, interactive = false)
             } else if (intent?.action == Intent.ACTION_USER_PRESENT) {
                 if (::frameScheduler.isInitialized) {
                     frameScheduler.start()
+                }
+                ProtectionCoordinator.onUserUnlocked(applicationContext)
+                if (ProtectionCoordinator.isOverlayVisible() &&
+                    ProtectionCoordinator.getActiveInterventionSource() == InterventionSource.VISUAL_CONTENT
+                ) {
+                    startBehindProtectionVerificationLoop(
+                        targetPkg = ProtectionCoordinator.getActiveProtectedPackage(),
+                        targetWinId = ProtectionCoordinator.getActiveProtectedWindowId()
+                    )
                 }
                 BehaviouralProtectionCoordinator.onScreenStateChanged(applicationContext, interactive = true)
             }
@@ -375,7 +393,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                 newPackageName = newPkg
             )
 
-            val isExcluded = prefs.excludedPackages.contains(newPkg) || newPkg == SELF_PACKAGE
+            val isExcluded = isPackageExcluded(prefs, newPkg) || newPkg == SELF_PACKAGE
 
             EventBridge.emitForegroundAppChanged(
                 packageName = newPkg,
@@ -402,7 +420,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         if (currentForegroundPackage.isNotBlank() &&
             currentForegroundPackage != "None" &&
             currentForegroundPackage != SELF_PACKAGE &&
-            !prefs.excludedPackages.contains(currentForegroundPackage)
+            !isPackageExcluded(prefs, currentForegroundPackage)
         ) {
             BehaviouralProtectionCoordinator.onAccessibilityEventInline(
                 context = applicationContext,
@@ -419,7 +437,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
             activePkg == SELF_PACKAGE ||
             ActiveWindowResolver.isLauncherPackage(activePkg)
         ) return
-        if (prefs.excludedPackages.contains(activePkg)) return
+        if (isPackageExcluded(prefs, activePkg)) return
 
         // SPLIT-SECOND FAST-PATH (< 50 ms):
         // 1. On incoming inline event text (social apps + user-added custom blocked pages across all apps)
@@ -853,6 +871,16 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                     )
                 )
 
+                if (decision.shouldShowOverlay &&
+                    ProtectionCoordinator.isOverlayVisible() &&
+                    ProtectionCoordinator.getActiveInterventionSource() == com.paulfruitful.screenguard.protection.InterventionSource.VISUAL_CONTENT
+                ) {
+                    startBehindProtectionVerificationLoop(
+                        targetPkg = outcome.packageName,
+                        targetWinId = outcome.windowId
+                    )
+                }
+
                 val needsRapidFollowUp =
                     decision.targetOverlayState == OverlayState.PENDING ||
                         effectiveClassification.predictedCategory == ContentCategory.UNCERTAIN.name ||
@@ -1041,7 +1069,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                         )
                         val pkg = resolved.packageName
                         if (pkg.isBlank() || pkg == "None" || pkg == SELF_PACKAGE) continue
-                        if (prefs.excludedPackages.contains(pkg)) continue
+                        if (isPackageExcluded(prefs, pkg)) continue
 
                         if (pkg != currentForegroundPackage) {
                             currentForegroundPackage = pkg
@@ -1059,7 +1087,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                         }
                     } else {
                         val pkg = currentForegroundPackage
-                        if (pkg == SELF_PACKAGE || prefs.excludedPackages.contains(pkg)) continue
+                        if (pkg == SELF_PACKAGE || isPackageExcluded(prefs, pkg)) continue
                     }
 
                     frameScheduler.request(
@@ -1076,9 +1104,202 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isPackageExcluded(prefs: UserPreferencesData, pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        if (ProtectedAppPolicy.isNonExcludable(applicationContext, pkg)) return false
+        return prefs.excludedPackages.contains(pkg)
+    }
+
+    private fun startBehindProtectionVerificationLoop(
+        targetPkg: String,
+        targetWinId: Int
+    ) {
+        if (targetPkg.isBlank() || targetPkg == "None" || targetPkg == SELF_PACKAGE) return
+        if (behindProtectionVerifyJob?.isActive == true &&
+            ProtectionCoordinator.getActiveProtectedPackage() == targetPkg
+        ) {
+            return
+        }
+        behindProtectionVerifyJob?.cancel()
+        behindProtectionVerifyJob = serviceScope.launch {
+            val maxChecks = 24
+            for (attempt in 1..maxChecks) {
+                delay(1150L)
+                if (!isActive ||
+                    !ProtectionCoordinator.isOverlayVisible() ||
+                    ProtectionCoordinator.isInInteractiveBreakOrCoolOff() ||
+                    ProtectionCoordinator.getActiveInterventionSource() != InterventionSource.VISUAL_CONTENT ||
+                    ProtectionCoordinator.getActiveProtectedPackage() != targetPkg
+                ) {
+                    break
+                }
+                val prefs = LocalStorage.getPreferences(applicationContext)
+                if (!prefs.protectionEnabled) break
+
+                // Layer 1: Inspect live underlying window text/URL/account context behind overlay
+                val visibleText = try {
+                    ScreenTextContextAnalyzer.extractVisibleWindowTextQuick(
+                        service = this@ScreenGuardAccessibilityService,
+                        targetPackageName = targetPkg
+                    )
+                } catch (_: Exception) {
+                    ""
+                }
+                val isSocial = targetPkg in AdultAccountDirectory.SOCIAL_PACKAGES
+                val accountMatch = if (visibleText.isNotBlank()) {
+                    AdultAccountDirectory.inspect(visibleText, isSocialApp = isSocial)
+                } else {
+                    null
+                }
+                val textSig = if (visibleText.isNotBlank()) {
+                    ScreenTextContextAnalyzer.scoreText(visibleText.lowercase(), false, 1L)
+                } else {
+                    null
+                }
+
+                if (accountMatch?.shouldBlockImmediately == true ||
+                    (textSig?.isExplicitPornDomain == true && !textSig.isBenignEducationalOrDialogue)
+                ) {
+                    ProtectionCoordinator.onClassificationResult(
+                        context = applicationContext,
+                        result = ClassificationResult(
+                            scores = mapOf("EXPLICIT" to 0.99f),
+                            predictedCategory = ContentCategory.EXPLICIT.name,
+                            confidence = 0.99f,
+                            pornScore = 0.99f,
+                            explicitScore = 0.99f,
+                            isExplicit = true,
+                            confirmedIntervention = true,
+                            processingDurationMs = 1L,
+                            modelVersion = ProtectionDecisionEngine.DETERMINISTIC_URL_MODEL_VERSION,
+                            successful = true,
+                            packageName = targetPkg,
+                            windowId = targetWinId
+                        ),
+                        appLabel = currentForegroundAppLabel
+                    )
+                    continue
+                }
+
+                // Layer 2: Android 14+ per-window capture behind the overlay (zero alpha flash)
+                val effectiveWinId = if (targetWinId >= 0) {
+                    targetWinId
+                } else {
+                    ProtectionCoordinator.getActiveProtectedWindowId()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && effectiveWinId >= 0) {
+                    val outcome = AccessibilityScreenshotCapturer.captureWindowBehindOverlay(
+                        service = this@ScreenGuardAccessibilityService,
+                        windowId = effectiveWinId,
+                        packageName = targetPkg
+                    )
+                    val cls = outcome.classificationResult
+                    if (outcome.succeeded && cls != null) {
+                        val policy = ProtectionCoordinator.buildPolicyConfig(prefs)
+                        val captionEvidence = CaptionAndOcrAnalyzer.buildCaptionEvidence(
+                            textSig ?: ScreenTextContextAnalyzer.getLatestSignal()
+                        )
+                        val audioEvidence = AudioPlaybackCapturePrototype.inspectAudioEvidence(
+                            context = applicationContext,
+                            foregroundPackage = targetPkg
+                        )
+                        val visualEvidence = VisualEvidence(
+                            available = cls.successful,
+                            predictedCategory = cls.predictedCategory,
+                            confidence = cls.confidence,
+                            pornScore = cls.pornScore,
+                            sexyScore = cls.sexyScore,
+                            hentaiScore = cls.hentaiScore,
+                            neutralScore = cls.neutralScore,
+                            drawingsScore = cls.drawingsScore,
+                            explicitScore = cls.explicitScore,
+                            nudityScore = cls.nudityScore,
+                            sexualActivityScore = cls.sexualActivityScore,
+                            stage2Triggered = cls.stage2Triggered,
+                            stage2NsfwScore = cls.stage2NsfwScore,
+                            roiScanTriggered = cls.preprocessingApplied.contains("ROI"),
+                            maxRoiPornScore = cls.pornScore,
+                            isLowLight = cls.isLowLightFrame,
+                            meanLuminance = cls.meanLuminance,
+                            stage1DurationMs = (cls.processingDurationMs - cls.stage2DurationMs).coerceAtLeast(1L),
+                            totalVisualDurationMs = cls.processingDurationMs
+                        )
+                        val contextEvidence = DetectionEngine.getLatestContextEvidence()
+                        val fused = MultimodalFusionEngine.fuse(
+                            bundle = MultimodalEvidenceBundle(
+                                visual = visualEvidence,
+                                audio = audioEvidence,
+                                caption = captionEvidence,
+                                ocr = OcrFrameEvidence(
+                                    available = contextEvidence.ocrTextFound,
+                                    durationMs = contextEvidence.durationMs
+                                ),
+                                contextVerifier = contextEvidence
+                            ),
+                            policy = policy
+                        )
+                        val effectiveClassification = if (fused.dialogueOnlySuppressed) {
+                            cls.copy(
+                                predictedCategory = ContentCategory.NON_EXPLICIT.name,
+                                confidence = fused.finalConfidence,
+                                isExplicit = false,
+                                confirmedIntervention = false
+                            )
+                        } else {
+                            cls.copy(
+                                predictedCategory = fused.finalCategory,
+                                confidence = fused.finalConfidence
+                            )
+                        }
+                        val decision = ProtectionCoordinator.onClassificationResult(
+                            context = applicationContext,
+                            result = effectiveClassification,
+                            appLabel = currentForegroundAppLabel
+                        )
+                        android.util.Log.i(
+                            "SG_PIPELINE",
+                            "BEHIND_SHIELD_CHECK #$attempt pkg=$targetPkg cat=${effectiveClassification.predictedCategory} state=${decision.targetOverlayState} hide=${decision.shouldHideOverlay}"
+                        )
+                        if (!ProtectionCoordinator.isOverlayVisible()) break
+                    }
+                } else if (!ProtectionCoordinator.isDeterministicUrlTrigger() && visibleText.isNotBlank()) {
+                    // Android 11-13 fallback: strong non-sexual NLP context check behind overlay
+                    val nlp = OnDeviceNlpContextClassifier.classify(visibleText)
+                    if (nlp.dominantClass == "NON_SEXUAL" &&
+                        nlp.nonSexualContextProb >= 0.78f &&
+                        nlp.explicitSexualProb < 0.20f &&
+                        nlp.suggestivePromoProb < 0.20f &&
+                        !nlp.explicitPornDomainDetected
+                    ) {
+                        ProtectionCoordinator.onClassificationResult(
+                            context = applicationContext,
+                            result = ClassificationResult(
+                                scores = mapOf("NON_EXPLICIT" to nlp.nonSexualContextProb),
+                                predictedCategory = ContentCategory.NON_EXPLICIT.name,
+                                confidence = nlp.nonSexualContextProb,
+                                safeScore = nlp.nonSexualContextProb,
+                                isExplicit = false,
+                                confirmedIntervention = false,
+                                processingDurationMs = 1L,
+                                modelVersion = "behind-overlay-nlp-context",
+                                successful = true,
+                                packageName = targetPkg,
+                                windowId = targetWinId
+                            ),
+                            appLabel = currentForegroundAppLabel
+                        )
+                        if (!ProtectionCoordinator.isOverlayVisible()) break
+                    }
+                }
+            }
+        }
+    }
+
     private fun cleanupOnDisconnect(reason: String) {
         adaptiveWatchdogJob?.cancel()
         adaptiveWatchdogJob = null
+        behindProtectionVerifyJob?.cancel()
+        behindProtectionVerifyJob = null
         if (::frameScheduler.isInitialized) {
             frameScheduler.stop()
         }

@@ -128,7 +128,7 @@ export function DashboardScreen({
       onOpenAccessibilitySettings();
       return;
     }
-    if (monitoringActive && accountability.active) {
+    if (monitoringActive && (accountability.active || accountability.lockForLife)) {
       onNavigateToProtection();
       return;
     }
@@ -236,8 +236,12 @@ export function DashboardScreen({
               ? 'Enable Protection'
               : serviceStoppedBySystem
               ? 'Fix in Accessibility Settings'
+              : monitoringActive && accountability.lockForLife
+              ? 'Locked for Life'
               : monitoringActive && accountability.active
               ? 'Protection Locked'
+              : monitoringActive && !accountability.coolOffGateUnlocked
+              ? 'Pause (5m Cool Room)'
               : monitoringActive
               ? 'Pause Protection'
               : 'Resume Protection'}

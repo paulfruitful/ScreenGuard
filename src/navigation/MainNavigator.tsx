@@ -79,6 +79,7 @@ export function MainNavigator() {
     cancelAccountabilityDeactivation,
     confirmAccountabilityDeactivation,
     setAccountabilityPin,
+    openPauseUnlockCoolOffGate,
     activateDeviceAdmin,
     openDeviceAdminSettings,
     deactivateDeviceAdmin,
@@ -234,6 +235,9 @@ export function MainNavigator() {
               status={accountability}
               onEnable={enableAccountability}
               onConfirmDeactivation={confirmAccountabilityDeactivation}
+              onOpenCoolOffGate={() =>
+                openPauseUnlockCoolOffGate('UNLOCK_PROTECTION')
+              }
               onActivateAdmin={activateDeviceAdmin}
               onOpenAdminSettings={openDeviceAdminSettings}
               onDeactivateAdmin={deactivateDeviceAdmin}
@@ -245,6 +249,8 @@ export function MainNavigator() {
             <SettingsScreen
               preferences={preferences}
               protectionLocked={accountability.active}
+              lockForLife={Boolean(accountability.lockForLife)}
+              coolOffGateUnlocked={Boolean(accountability.coolOffGateUnlocked)}
               appUpdate={appUpdate}
               isCheckingUpdate={isCheckingUpdate}
               isDownloadingUpdate={isDownloadingUpdate}

@@ -40,6 +40,13 @@ object ActiveWindowResolver {
 
     private val IGNORED_TRANSIENT_PACKAGES = setOf(
         "com.android.systemui",
+        "com.android.keyguard",
+        "com.miui.aod",
+        "com.miui.keyguard",
+        "com.samsung.android.app.aodservice",
+        "com.samsung.android.keyguard",
+        "com.coloros.keyguard",
+        "com.oplus.keyguard",
         "miui.systemui.plugin",
         "com.miui.systemui.plugin",
         "android",
