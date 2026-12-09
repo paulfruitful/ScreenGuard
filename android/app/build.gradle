@@ -21,8 +21,8 @@ android {
         applicationId "com.paulfruitful.screenguard"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 57
-        versionName "1.6.7"
+        versionCode 58
+        versionName "1.6.8"
 
         ndk {
             abiFilters "armeabi-v7a", "arm64-v8a"
@@ -61,13 +61,26 @@ android {
             enableV2Signing true
             enableV3Signing true
         }
+        release {
+            def storePath = System.getenv("SIGNING_STORE_FILE")
+            if (storePath != null && !storePath.trim().isEmpty() && file(storePath).exists()) {
+                storeFile file(storePath)
+                storePassword System.getenv("SIGNING_STORE_PASSWORD")
+                keyAlias System.getenv("SIGNING_KEY_ALIAS")
+                keyPassword System.getenv("SIGNING_KEY_PASSWORD")
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
     }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            signingConfig signingConfigs.debug
+            def hasReleaseSigning = signingConfigs.release.storeFile != null && signingConfigs.release.storeFile.exists()
+            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }

@@ -11,9 +11,13 @@ import com.paulfruitful.screenguard.multimodal.MultimodalFusionEngine
 import com.paulfruitful.screenguard.multimodal.NonSexualSceneEvidence
 import com.paulfruitful.screenguard.multimodal.OcrFrameEvidence
 import com.paulfruitful.screenguard.multimodal.OnDeviceNlpContextClassifier
+import com.paulfruitful.screenguard.multimodal.SafeFrameHeuristicEvidence
+import com.paulfruitful.screenguard.multimodal.SafeFrameHeuristics
 import com.paulfruitful.screenguard.multimodal.VisualEvidence
 import com.paulfruitful.screenguard.protection.DecisionDirective
 import com.paulfruitful.screenguard.protection.OverlayState
+import com.paulfruitful.screenguard.protection.ProactiveShieldAction
+import com.paulfruitful.screenguard.protection.ProactiveShieldGate
 import com.paulfruitful.screenguard.protection.ProtectedAppPolicy
 import com.paulfruitful.screenguard.protection.ProtectionDecisionEngine
 import com.paulfruitful.screenguard.protection.ProtectionPolicyConfig
@@ -708,5 +712,173 @@ class FalsePositiveAndStrictnessTest {
             assertTrue("$pkg must be ignored as transient overlay", ActiveWindowResolver.isTransientSystemOverlay(pkg))
         }
         assertFalse(ActiveWindowResolver.isTransientSystemOverlay("com.twitter.android"))
+    }
+
+    @Test
+    fun safeFrameHeuristics_identifiesDarkUiAndCoolScenesWithoutSkinToneBias() {
+        val w = 32
+        val h = 32
+        // 1. Dark-mode UI screen (near-black solid)
+        val darkUiPixels = IntArray(w * h) { 0xFF101216.toInt() }
+        val darkRes = SafeFrameHeuristics.analyzePixels(darkUiPixels, w, h)
+        assertTrue(darkRes.executed)
+        assertTrue("Dark-mode UI should be confirmed safe", darkRes.isFlatOrDarkUiScreen)
+        assertTrue(darkRes.isConfirmedSafeUiOrCoolScene)
+
+        // 2. Cool blue/green outdoor scene (sky + grass)
+        val coolPixels = IntArray(w * h) { idx ->
+            if (idx < (w * h) / 2) 0xFF2A7BD8.toInt() else 0xFF2E8B57.toInt()
+        }
+        val coolRes = SafeFrameHeuristics.analyzePixels(coolPixels, w, h)
+        assertTrue("Cool blue/green non-human scene should be confirmed safe", coolRes.isCoolNonHumanScene)
+        assertTrue(coolRes.isConfirmedSafeUiOrCoolScene)
+
+        // 3. Light peach skin tone -> must NOT be falsely classified as flat/cool non-human
+        val lightSkinPixels = IntArray(w * h) { 0xFFE5B89B.toInt() }
+        val lightRes = SafeFrameHeuristics.analyzePixels(lightSkinPixels, w, h)
+        assertFalse("Light skin tone must not trigger cool/flat UI veto", lightRes.isConfirmedSafeUiOrCoolScene)
+
+        // 4. Deep dark-brown skin tone -> must NOT be falsely classified as flat/cool non-human
+        val deepSkinPixels = IntArray(w * h) { 0xFF5C3824.toInt() }
+        val deepRes = SafeFrameHeuristics.analyzePixels(deepSkinPixels, w, h)
+        assertFalse("Deep dark-brown skin tone must not trigger cool/flat UI veto", deepRes.isConfirmedSafeUiOrCoolScene)
+    }
+
+    @Test
+    fun proactiveShieldGate_decidesWhenToCastAndWhenNotToCast() {
+        ProactiveShieldGate.clearMemory()
+        val pkg = "com.instagram.android"
+
+        // 1. Single-model Stage 1 hallucination refuted by Stage 2 SFW -> SAFE_DO_NOT_CAST
+        val stage1Hallucination = ClassificationResult(
+            scores = mapOf("porn" to 0.80f),
+            predictedCategory = ContentCategory.NUDITY.name,
+            confidence = 0.80f,
+            pornScore = 0.80f,
+            sexyScore = 0.04f,
+            stage2Triggered = true,
+            stage2NsfwScore = 0.10f,
+            frameHash = "1234567890abcdef",
+            processingDurationMs = 15L,
+            modelVersion = "test",
+            successful = true,
+            packageName = pkg
+        )
+        val hallucinationFused = fuse(
+            VisualEvidence(
+                predictedCategory = ContentCategory.NUDITY.name,
+                confidence = 0.80f,
+                pornScore = 0.80f,
+                sexyScore = 0.04f,
+                stage2Triggered = true,
+                stage2NsfwScore = 0.10f
+            ),
+            ""
+        )
+        val verdictHallucination = ProactiveShieldGate.evaluatePreCast(
+            result = stage1Hallucination,
+            fused = hallucinationFused,
+            contextEvidence = ContextVerificationEvidence(executed = true),
+            packageName = pkg,
+            nowElapsedMs = 10_000L
+        )
+        assertEquals(ProactiveShieldAction.SAFE_DO_NOT_CAST, verdictHallucination.action)
+
+        // 2. Borderline single-model disagreement -> HOLD_AND_VERIFY (do not cast yet!)
+        val borderline = stage1Hallucination.copy(
+            pornScore = 0.68f,
+            confidence = 0.68f,
+            sexyScore = 0.20f,
+            stage2NsfwScore = 0.34f
+        )
+        val borderlineFused = fuse(
+            VisualEvidence(
+                predictedCategory = ContentCategory.NUDITY.name,
+                confidence = 0.68f,
+                pornScore = 0.68f,
+                nudityScore = 0.68f,
+                sexyScore = 0.20f,
+                stage2Triggered = true,
+                stage2NsfwScore = 0.34f
+            ),
+            ""
+        )
+        val verdictBorderline = ProactiveShieldGate.evaluatePreCast(
+            result = borderline,
+            fused = borderlineFused,
+            contextEvidence = ContextVerificationEvidence(executed = true),
+            packageName = pkg,
+            nowElapsedMs = 10_000L
+        )
+        assertEquals(ProactiveShieldAction.HOLD_AND_VERIFY, verdictBorderline.action)
+
+        // 3. Text-dense chat/article screen veto in MultimodalFusionEngine
+        val textDenseCtx = ContextVerificationEvidence(
+            executed = true,
+            ocrTextFound = true,
+            ocrCharCount = 120,
+            ocrBlockCount = 7,
+            nlpScore = OnDeviceNlpContextClassifier.classify("Breaking news update and comments from readers today")
+        )
+        val textDenseFused = fuse(
+            VisualEvidence(
+                predictedCategory = ContentCategory.NUDITY.name,
+                confidence = 0.72f,
+                pornScore = 0.55f,
+                stage2Triggered = true,
+                stage2NsfwScore = 0.52f
+            ),
+            "Breaking news update and comments from readers today",
+            textDenseCtx
+        )
+        assertFalse("Text-dense non-sexual UI screen must not intervene", textDenseFused.shouldIntervene)
+        assertTrue(textDenseFused.corroboratingModalities.contains("TEXT_DENSE_UI_VETO"))
+
+        // 4. Genuine dual-model explicit porn -> CAST_SHIELD
+        val realExplicit = ClassificationResult(
+            scores = mapOf("porn" to 0.88f),
+            predictedCategory = ContentCategory.EXPLICIT.name,
+            confidence = 0.88f,
+            pornScore = 0.88f,
+            explicitScore = 0.88f,
+            stage2Triggered = true,
+            stage2NsfwScore = 0.84f,
+            frameHash = "abcdef0123456789",
+            processingDurationMs = 15L,
+            modelVersion = "test",
+            successful = true,
+            packageName = pkg
+        )
+        val realFused = fuse(
+            VisualEvidence(
+                predictedCategory = ContentCategory.EXPLICIT.name,
+                confidence = 0.88f,
+                pornScore = 0.88f,
+                explicitScore = 0.88f,
+                stage2Triggered = true,
+                stage2NsfwScore = 0.84f
+            ),
+            ""
+        )
+        val verdictReal = ProactiveShieldGate.evaluatePreCast(
+            result = realExplicit,
+            fused = realFused,
+            contextEvidence = ContextVerificationEvidence(executed = true),
+            packageName = pkg,
+            nowElapsedMs = 10_000L
+        )
+        assertEquals(ProactiveShieldAction.CAST_SHIELD, verdictReal.action)
+
+        // 5. After user taps "Check Screen Safety" and clears a safe frame, identical hash is not immediately re-cast
+        ProactiveShieldGate.recordClearedSafeFrame(pkg, "00ff00ff00ff00ff", nowElapsedMs = 10_000L)
+        val clearedAgain = ProactiveShieldGate.evaluatePreCast(
+            result = realExplicit.copy(pornScore = 0.75f, stage2NsfwScore = 0.65f, frameHash = "00ff00ff00ff00ff"),
+            fused = realFused,
+            contextEvidence = ContextVerificationEvidence(executed = true),
+            packageName = pkg,
+            nowElapsedMs = 12_000L
+        )
+        assertEquals(ProactiveShieldAction.SAFE_DO_NOT_CAST, clearedAgain.action)
+        ProactiveShieldGate.clearMemory()
     }
 }

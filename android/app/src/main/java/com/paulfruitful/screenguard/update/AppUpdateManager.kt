@@ -3,14 +3,8 @@ package com.paulfruitful.screenguard.update
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.provider.Settings
-import androidx.core.content.FileProvider
 import com.paulfruitful.screenguard.BuildConfig
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -109,24 +103,11 @@ object AppUpdateManager {
         }
     }
 
-    fun canRequestPackageInstalls(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
-    }
+    fun canRequestPackageInstalls(context: Context): Boolean = true
 
     fun openInstallUnknownAppsSettings(context: Context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}")
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        }
+        // No-op: updates open directly in the user's browser via GitHub Releases so
+        // Screen Guard never declares the sensitive REQUEST_INSTALL_PACKAGES permission.
     }
 
     fun downloadAndInstall(
@@ -139,120 +120,16 @@ object AppUpdateManager {
             "Only HTTPS GitHub release URLs are allowed for updates."
         }
         val appCtx = context.applicationContext
-        val updatesDir = File(appCtx.cacheDir, "updates").apply { mkdirs() }
-        val safeFileName = assetName
-            .ifBlank { "ScreenGuard-update.apk" }
-            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val targetFile = File(updatesDir, safeFileName)
-        val tempFile = File(updatesDir, "$safeFileName.part")
-
-        // Download APK (following GitHub CDN redirects)
-        var currentUrl = downloadUrl
-        var redirects = 0
-        var conn: HttpURLConnection? = null
-        while (redirects < 6) {
-            val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("User-Agent", "ScreenGuard-Android/${BuildConfig.VERSION_NAME}")
-            }
-            val code = c.responseCode
-            if (code in listOf(301, 302, 303, 307, 308)) {
-                val location = c.getHeaderField("Location")
-                c.disconnect()
-                if (location.isNullOrBlank()) {
-                    throw IllegalStateException("Redirect missing Location header")
-                }
-                currentUrl = location
-                redirects++
-            } else {
-                conn = c
-                break
-            }
-        }
-
-        val activeConn = conn ?: throw IllegalStateException("Too many redirects downloading update")
-        try {
-            val code = activeConn.responseCode
-            if (code !in 200..299) {
-                throw IllegalStateException("Update download failed with HTTP $code")
-            }
-            val totalBytes = activeConn.contentLengthLong.coerceAtLeast(0L)
-
-            // Clean up any older cached APKs first so cache stays small
-            updatesDir.listFiles()?.forEach { existing ->
-                if (existing.name != safeFileName && existing.name != tempFile.name) {
-                    existing.delete()
-                }
-            }
-
-            if (targetFile.exists() && totalBytes > 0L && targetFile.length() == totalBytes) {
-                onProgress(100, totalBytes, totalBytes)
-            } else {
-                BufferedInputStream(activeConn.inputStream).use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        var downloaded = 0L
-                        var lastReportedPct = -1
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            val pct = if (totalBytes > 0L) {
-                                ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                            } else {
-                                0
-                            }
-                            if (pct != lastReportedPct) {
-                                lastReportedPct = pct
-                                onProgress(pct, downloaded, totalBytes)
-                            }
-                        }
-                        output.flush()
-                    }
-                }
-                if (targetFile.exists()) targetFile.delete()
-                if (!tempFile.renameTo(targetFile)) {
-                    tempFile.copyTo(targetFile, overwrite = true)
-                    tempFile.delete()
-                }
-                onProgress(100, targetFile.length(), maxOf(totalBytes, targetFile.length()))
-            }
-        } finally {
-            activeConn.disconnect()
-        }
-
-        if (!canRequestPackageInstalls(appCtx)) {
-            openInstallUnknownAppsSettings(appCtx)
-            return UpdateInstallOutcome(
-                status = "NEEDS_INSTALL_PERMISSION",
-                message = "Allow 'Install unknown apps' for Screen Guard, then tap Update Now again.",
-                filePath = targetFile.absolutePath
-            )
-        }
-
-        launchPackageInstaller(appCtx, targetFile)
-        return UpdateInstallOutcome(
-            status = "INSTALLER_LAUNCHED",
-            message = "Android installer opened. Tap Update to finish installing.",
-            filePath = targetFile.absolutePath
-        )
-    }
-
-    private fun launchPackageInstaller(context: Context, apkFile: File) {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile
-        )
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        onProgress(100, 1L, 1L)
+        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(installIntent)
+        appCtx.startActivity(browserIntent)
+        return UpdateInstallOutcome(
+            status = "INSTALLER_LAUNCHED",
+            message = "Opened official GitHub Release download in your browser.",
+            filePath = downloadUrl
+        )
     }
 
     internal fun normalizeVersion(raw: String): String =

@@ -35,6 +35,8 @@ import com.paulfruitful.screenguard.multimodal.OnDeviceContextVerifier
 import com.paulfruitful.screenguard.multimodal.OnDeviceNlpContextClassifier
 import com.paulfruitful.screenguard.multimodal.VisualEvidence
 import com.paulfruitful.screenguard.protection.InterventionSource
+import com.paulfruitful.screenguard.protection.ProactiveShieldAction
+import com.paulfruitful.screenguard.protection.ProactiveShieldGate
 import com.paulfruitful.screenguard.protection.ProtectedAppPolicy
 import com.paulfruitful.screenguard.protection.ProtectionDecisionEngine
 import com.paulfruitful.screenguard.storage.UserPreferencesData
@@ -785,26 +787,49 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                 val fused = MultimodalFusionEngine.fuse(bundle, policy)
                 latestFusedDecision = fused
 
-                // Apply fused category/confidence (and tag deterministic URL domain blocks)
-                val effectiveClassification = if (fused.dialogueOnlySuppressed) {
-                    classification.copy(
-                        predictedCategory = ContentCategory.NON_EXPLICIT.name,
-                        confidence = fused.finalConfidence,
-                        isExplicit = false,
-                        confirmedIntervention = false
-                    )
-                } else if (fused.primaryModality == "CAPTION_URL_DOMAIN") {
-                    classification.copy(
-                        predictedCategory = ContentCategory.EXPLICIT.name,
-                        confidence = fused.finalConfidence,
-                        isExplicit = true,
-                        modelVersion = ProtectionDecisionEngine.DETERMINISTIC_URL_MODEL_VERSION
-                    )
-                } else {
-                    classification.copy(
-                        predictedCategory = fused.finalCategory,
-                        confidence = fused.finalConfidence
-                    )
+                // Proactive Shield Safety Gate: decides WHEN to cast and WHEN NOT to cast
+                // (prevents single-model hallucinations, recently cleared safe frames, and
+                // text-dense/flat/cool UI false positives from casting a disruptive shield).
+                val proactiveVerdict = ProactiveShieldGate.evaluatePreCast(
+                    result = classification,
+                    fused = fused,
+                    contextEvidence = contextEvidence,
+                    packageName = outcome.packageName
+                )
+
+                // Apply fused + proactive gate category/confidence (and tag deterministic URL domain blocks)
+                val effectiveClassification = when {
+                    fused.primaryModality == "CAPTION_URL_DOMAIN" -> {
+                        classification.copy(
+                            predictedCategory = ContentCategory.EXPLICIT.name,
+                            confidence = fused.finalConfidence,
+                            isExplicit = true,
+                            modelVersion = ProtectionDecisionEngine.DETERMINISTIC_URL_MODEL_VERSION
+                        )
+                    }
+                    fused.dialogueOnlySuppressed ||
+                        proactiveVerdict.action == ProactiveShieldAction.SAFE_DO_NOT_CAST -> {
+                        classification.copy(
+                            predictedCategory = ContentCategory.NON_EXPLICIT.name,
+                            confidence = maxOf(fused.finalConfidence, 0.85f).coerceIn(0f, 1f),
+                            isExplicit = false,
+                            confirmedIntervention = false
+                        )
+                    }
+                    proactiveVerdict.action == ProactiveShieldAction.HOLD_AND_VERIFY -> {
+                        classification.copy(
+                            predictedCategory = ContentCategory.UNCERTAIN.name,
+                            confidence = fused.finalConfidence,
+                            isExplicit = false,
+                            confirmedIntervention = false
+                        )
+                    }
+                    else -> {
+                        classification.copy(
+                            predictedCategory = fused.finalCategory,
+                            confidence = fused.finalConfidence
+                        )
+                    }
                 }
 
                 EventBridge.emitClassificationResult(effectiveClassification)
@@ -1110,6 +1135,166 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         return prefs.excludedPackages.contains(pkg)
     }
 
+    /**
+     * Immediately rechecks the underlying screen behind the Protective Shield when the user
+     * taps the "Check Screen Safety" button on the overlay.
+     */
+    fun triggerManualScreenSafetyRecheck(
+        targetPkg: String,
+        targetWinId: Int
+    ) {
+        if (targetPkg.isBlank() || targetPkg == "None" || targetPkg == SELF_PACKAGE) {
+            ProtectionCoordinator.onManualSafetyRecheckStillUnsafe("Unable to identify app behind shield")
+            return
+        }
+        serviceScope.launch {
+            try {
+                if (!ProtectionCoordinator.isOverlayVisible() ||
+                    ProtectionCoordinator.isInInteractiveBreakOrCoolOff()
+                ) {
+                    return@launch
+                }
+
+                // Layer 1: Live Accessibility text/URL/adult-account check behind the overlay
+                val visibleText = try {
+                    ScreenTextContextAnalyzer.extractVisibleWindowTextQuick(
+                        service = this@ScreenGuardAccessibilityService,
+                        targetPackageName = targetPkg
+                    )
+                } catch (_: Exception) {
+                    ""
+                }
+                val isSocial = targetPkg in AdultAccountDirectory.SOCIAL_PACKAGES
+                val accountMatch = if (visibleText.isNotBlank()) {
+                    AdultAccountDirectory.inspect(visibleText, isSocialApp = isSocial)
+                } else null
+                val textSig = if (visibleText.isNotBlank()) {
+                    ScreenTextContextAnalyzer.scoreText(visibleText.lowercase(), false, 1L)
+                } else null
+
+                if (accountMatch?.shouldBlockImmediately == true ||
+                    (textSig?.isExplicitPornDomain == true && !textSig.isBenignEducationalOrDialogue)
+                ) {
+                    ProtectionCoordinator.onManualSafetyRecheckStillUnsafe(
+                        "Adult link/account still detected — Shield kept"
+                    )
+                    return@launch
+                }
+
+                // Layer 2: Android 14+ per-window hardware capture behind overlay (zero alpha flash)
+                val effectiveWinId = if (targetWinId >= 0) {
+                    targetWinId
+                } else {
+                    ProtectionCoordinator.getActiveProtectedWindowId()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && effectiveWinId >= 0) {
+                    val outcome = AccessibilityScreenshotCapturer.captureWindowBehindOverlay(
+                        service = this@ScreenGuardAccessibilityService,
+                        windowId = effectiveWinId,
+                        packageName = targetPkg
+                    )
+                    val cls = outcome.classificationResult
+                    if (outcome.succeeded && cls != null) {
+                        val prefs = LocalStorage.getPreferences(applicationContext)
+                        val policy = ProtectionCoordinator.buildPolicyConfig(prefs)
+                        val captionEvidence = CaptionAndOcrAnalyzer.buildCaptionEvidence(
+                            textSig ?: ScreenTextContextAnalyzer.getLatestSignal()
+                        )
+                        val audioEvidence = AudioPlaybackCapturePrototype.inspectAudioEvidence(
+                            context = applicationContext,
+                            foregroundPackage = targetPkg
+                        )
+                        val visualEvidence = VisualEvidence(
+                            available = cls.successful,
+                            predictedCategory = cls.predictedCategory,
+                            confidence = cls.confidence,
+                            pornScore = cls.pornScore,
+                            sexyScore = cls.sexyScore,
+                            hentaiScore = cls.hentaiScore,
+                            neutralScore = cls.neutralScore,
+                            drawingsScore = cls.drawingsScore,
+                            explicitScore = cls.explicitScore,
+                            nudityScore = cls.nudityScore,
+                            sexualActivityScore = cls.sexualActivityScore,
+                            stage2Triggered = cls.stage2Triggered,
+                            stage2NsfwScore = cls.stage2NsfwScore,
+                            roiScanTriggered = cls.preprocessingApplied.contains("ROI"),
+                            maxRoiPornScore = cls.pornScore,
+                            isLowLight = cls.isLowLightFrame,
+                            meanLuminance = cls.meanLuminance,
+                            stage1DurationMs = (cls.processingDurationMs - cls.stage2DurationMs).coerceAtLeast(1L),
+                            totalVisualDurationMs = cls.processingDurationMs
+                        )
+                        val contextEvidence = DetectionEngine.getLatestContextEvidence()
+                        val fused = MultimodalFusionEngine.fuse(
+                            bundle = MultimodalEvidenceBundle(
+                                visual = visualEvidence,
+                                audio = audioEvidence,
+                                caption = captionEvidence,
+                                ocr = OcrFrameEvidence(
+                                    available = contextEvidence.ocrTextFound,
+                                    durationMs = contextEvidence.durationMs
+                                ),
+                                contextVerifier = contextEvidence
+                            ),
+                            policy = policy
+                        )
+                        val verdict = ProactiveShieldGate.evaluatePreCast(
+                            result = cls,
+                            fused = fused,
+                            contextEvidence = contextEvidence,
+                            packageName = targetPkg
+                        )
+                        android.util.Log.i(
+                            "SG_PIPELINE",
+                            "MANUAL_SAFETY_RECHECK pkg=$targetPkg action=${verdict.action} cat=${fused.finalCategory} reason=${verdict.reason}"
+                        )
+                        if (verdict.action == ProactiveShieldAction.SAFE_DO_NOT_CAST) {
+                            ProtectionCoordinator.onManualSafetyRecheckCleared(
+                                context = applicationContext,
+                                packageName = targetPkg,
+                                frameHash = cls.frameHash,
+                                reasonDetail = verdict.reason
+                            )
+                        } else {
+                            ProtectionCoordinator.onManualSafetyRecheckStillUnsafe(
+                                "Unsafe content still detected — Shield kept"
+                            )
+                        }
+                        return@launch
+                    }
+                }
+
+                // Layer 3: Fallback for Android 11-13 (or window capture unavailable)
+                if (!ProtectionCoordinator.isDeterministicUrlTrigger() && visibleText.isNotBlank()) {
+                    val nlp = OnDeviceNlpContextClassifier.classify(visibleText)
+                    if (nlp.dominantClass == "NON_SEXUAL" &&
+                        nlp.nonSexualContextProb >= 0.72f &&
+                        nlp.explicitSexualProb < 0.25f &&
+                        nlp.suggestivePromoProb < 0.25f &&
+                        !nlp.explicitPornDomainDetected
+                    ) {
+                        ProtectionCoordinator.onManualSafetyRecheckCleared(
+                            context = applicationContext,
+                            packageName = targetPkg,
+                            frameHash = "",
+                            reasonDetail = "Non-sexual screen text confirmed (${"%.0f".format(nlp.nonSexualContextProb * 100)}%)"
+                        )
+                        return@launch
+                    }
+                }
+
+                ProtectionCoordinator.onManualSafetyRecheckStillUnsafe(
+                    "Could not verify safe — Tap Return to Safe Browsing"
+                )
+            } catch (_: Exception) {
+                ProtectionCoordinator.onManualSafetyRecheckStillUnsafe(
+                    "Safety check error — Tap Return to Safe Browsing"
+                )
+            }
+        }
+    }
+
     private fun startBehindProtectionVerificationLoop(
         targetPkg: String,
         targetWinId: Int
@@ -1238,9 +1423,24 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                             ),
                             policy = policy
                         )
-                        val effectiveClassification = if (fused.dialogueOnlySuppressed) {
+                        val verdict = ProactiveShieldGate.evaluatePreCast(
+                            result = cls,
+                            fused = fused,
+                            contextEvidence = contextEvidence,
+                            packageName = targetPkg
+                        )
+                        val effectiveClassification = if (fused.dialogueOnlySuppressed ||
+                            verdict.action == ProactiveShieldAction.SAFE_DO_NOT_CAST
+                        ) {
                             cls.copy(
                                 predictedCategory = ContentCategory.NON_EXPLICIT.name,
+                                confidence = maxOf(fused.finalConfidence, 0.85f).coerceIn(0f, 1f),
+                                isExplicit = false,
+                                confirmedIntervention = false
+                            )
+                        } else if (verdict.action == ProactiveShieldAction.HOLD_AND_VERIFY) {
+                            cls.copy(
+                                predictedCategory = ContentCategory.UNCERTAIN.name,
                                 confidence = fused.finalConfidence,
                                 isExplicit = false,
                                 confirmedIntervention = false

@@ -31,9 +31,13 @@ data class ContextVerificationEvidence(
     val clothedSuggestivePoseScore: Float = 0f,
     // Burned-in video caption OCR + On-device NLP
     val ocrTextFound: Boolean = false,
+    val ocrCharCount: Int = 0,
+    val ocrBlockCount: Int = 0,
     val nlpScore: NlpContextScore = NlpContextScore(),
     // On-device 1,000-class everyday/normal-content verifier (animals, food, vehicles, landscapes, UI)
     val nonSexualScene: NonSexualSceneEvidence = NonSexualSceneEvidence(),
+    // Fast pixel heuristics for flat/dark UI screens and cool non-human scenes
+    val safeHeuristics: SafeFrameHeuristicEvidence = SafeFrameHeuristicEvidence(),
     val durationMs: Long = 0L
 )
 
@@ -93,17 +97,23 @@ object OnDeviceContextVerifier {
         //    are also recognized as portraits instead of skin/nudity).
         var faceCount = 0
         var largestFaceRatio = 0f
+        var totalFaceRatio = 0f
         fun scanFaces(input: InputImage) {
             try {
                 val faces = Tasks.await(faceDetector.process(input), TASK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 if (faces.size > faceCount) faceCount = faces.size
+                var sumRatio = 0f
                 for (face in faces) {
                     val box = face.boundingBox
                     val ratio = ((box.width().coerceAtLeast(0) * box.height().coerceAtLeast(0)).toFloat() / frameArea)
                         .coerceIn(0f, 1f)
+                    sumRatio += ratio
                     if (ratio > largestFaceRatio) {
                         largestFaceRatio = ratio
                     }
+                }
+                if (sumRatio > totalFaceRatio) {
+                    totalFaceRatio = sumRatio.coerceIn(0f, 1f)
                 }
             } catch (_: Exception) {
             }
@@ -115,18 +125,26 @@ object OnDeviceContextVerifier {
         if (faceCount == 0) {
             scanFaces(InputImage.fromBitmap(bitmap, 270))
         }
-        // A close-up talking head / vlog / reaction video typically has a face occupying >= 10% of the frame.
-        val isTalkingHead = faceCount >= 1 && largestFaceRatio >= 0.10f
+        // Normal talking-head videos, vlogs, podcasts, movies, and group/family scenes on portrait
+        // phones typically show a face occupying >= 4.5% of the screen (or >= 2 faces totaling >= 5%).
+        val isTalkingHead =
+            (faceCount >= 1 && largestFaceRatio >= 0.045f) ||
+                (faceCount >= 2 && totalFaceRatio >= 0.05f)
 
-        // 2. On-Device OCR (reads burned-in video captions) + Contextual NLP Classifier
+        // 2. On-Device OCR (reads burned-in video captions and UI text density) + Contextual NLP Classifier
         var ocrText = ""
+        var ocrBlockCount = 0
         if (runOcr) {
             try {
                 val visionText = Tasks.await(textRecognizer.process(image), TASK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                 ocrText = visionText.text.orEmpty().take(500)
+                ocrBlockCount = visionText.textBlocks.size
             } catch (_: Exception) {
             }
         }
+
+        // 3. Fast pixel heuristics (flat/dark UI & cool non-human scenes)
+        val safeHeuristics = SafeFrameHeuristics.analyze(bitmap)
 
         val combinedText = buildString {
             if (accessibilityText.isNotBlank()) append(accessibilityText).append(' ')
@@ -147,7 +165,10 @@ object OnDeviceContextVerifier {
             hipOscillationScore = 0f,
             clothedSuggestivePoseScore = 0f,
             ocrTextFound = ocrText.isNotBlank(),
+            ocrCharCount = ocrText.trim().length,
+            ocrBlockCount = ocrBlockCount,
             nlpScore = nlpScore,
+            safeHeuristics = safeHeuristics,
             durationMs = durMs
         )
     }

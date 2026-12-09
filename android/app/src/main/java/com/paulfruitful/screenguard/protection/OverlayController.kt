@@ -53,6 +53,7 @@ interface OverlayController {
     fun setTemporarilyTransparentForProbe(transparent: Boolean)
     fun updateProtection(reason: ProtectionReason)
     fun ensureVisibleOnUnlock()
+    fun setCheckSafetyFeedback(checking: Boolean, statusText: String? = null)
     fun isVisible(): Boolean
     fun onConfigurationChanged(newConfig: Configuration?)
     fun getLastError(): String
@@ -74,6 +75,7 @@ class ScreenGuardOverlayController(
     private val appContext: Context,
     private val onReturnToSafetyClicked: (ProtectionReason) -> Unit,
     private val onCoolOffClicked: (ProtectionReason) -> Unit,
+    private val onCheckScreenSafetyClicked: (ProtectionReason) -> Unit,
     private val onOpenScriptureClicked: (ProtectionReason, MinistryBibleVerse) -> Unit,
     private val onDismissClicked: (ProtectionReason) -> Unit
 ) : OverlayController {
@@ -110,7 +112,9 @@ class ScreenGuardOverlayController(
     private var openScriptureButton: TextView? = null
     private var primarySafeButton: TextView? = null
     private var coolOffButton: TextView? = null
+    private var checkSafetyButton: TextView? = null
     private var secondaryDismissButton: TextView? = null
+    private var resetSafetyFeedbackRunnable: Runnable? = null
 
     override fun isVisible(): Boolean = isOverlayAttached
 
@@ -710,6 +714,35 @@ class ScreenGuardOverlayController(
         coolOffButton = coolBtn
         card.addView(coolBtn)
 
+        // 6c. Proactive "Check Screen Safety" Action (rechecks underlying screen for false positives)
+        val checkBtn = TextView(context).apply {
+            text = "Check Screen Safety"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.parseColor("#0C2D84"))
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(context, 999f)
+                setColor(Color.parseColor("#F4F7FC"))
+                setStroke(dpInt(context, 1f), Color.parseColor("#CBD5E1"))
+            }
+            setPadding(dpInt(context, 16f), dpInt(context, 12f), dpInt(context, 16f), dpInt(context, 12f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dpInt(context, 8f)
+            }
+            setOnClickListener {
+                currentReason?.let { r -> onCheckScreenSafetyClicked(r) }
+            }
+        }
+        checkSafetyButton = checkBtn
+        card.addView(checkBtn)
+
         // 7. Optional Dismiss Action (subject to active protection policy)
         val dismissBtn = TextView(context).apply {
             text = "Dismiss for This Screen"
@@ -787,6 +820,7 @@ class ScreenGuardOverlayController(
                     }
                 }
                 coolOffButton?.visibility = View.GONE
+                checkSafetyButton?.visibility = View.GONE
                 secondaryDismissButton?.apply {
                     visibility = View.VISIBLE
                     text = "Continue"
@@ -828,6 +862,7 @@ class ScreenGuardOverlayController(
                     }
                 }
                 secondaryDismissButton?.visibility = View.GONE
+                checkSafetyButton?.visibility = View.GONE
                 return
             }
 
@@ -855,6 +890,7 @@ class ScreenGuardOverlayController(
                     }
                 }
                 secondaryDismissButton?.visibility = View.GONE
+                checkSafetyButton?.visibility = View.GONE
                 return
             }
 
@@ -905,6 +941,7 @@ class ScreenGuardOverlayController(
             // Hide Return to Safe Browsing and external Bible links so user cannot bypass.
             primarySafeButton?.visibility = View.GONE
             openScriptureButton?.visibility = View.GONE
+            checkSafetyButton?.visibility = View.GONE
             coolOffButton?.apply {
                 visibility = View.VISIBLE
                 text = "Cool Off"
@@ -939,9 +976,44 @@ class ScreenGuardOverlayController(
                     setStroke(dpInt(context, 1.5f), Color.parseColor("#0C2D84"))
                 }
             }
+            checkSafetyButton?.apply {
+                visibility = View.VISIBLE
+                isEnabled = true
+                alpha = 1f
+                text = "Check Screen Safety"
+            }
         }
 
         secondaryDismissButton?.visibility = View.GONE
+    }
+
+    override fun setCheckSafetyFeedback(checking: Boolean, statusText: String?) {
+        runOnMain {
+            resetSafetyFeedbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            resetSafetyFeedbackRunnable = null
+            val btn = checkSafetyButton ?: return@runOnMain
+            if (!isOverlayAttached || inBreakOrCoolOffMode) return@runOnMain
+            if (checking) {
+                btn.isEnabled = false
+                btn.alpha = 0.65f
+                btn.text = "Checking Screen Safety..."
+                stateBadgeText?.text = "↻  Checking Screen Safety..."
+            } else {
+                btn.isEnabled = true
+                btn.alpha = 1f
+                if (!statusText.isNullOrBlank()) {
+                    btn.text = statusText
+                    stateBadgeText?.text = "✓  Screen Guard Protected"
+                    val reset = Runnable {
+                        checkSafetyButton?.text = "Check Screen Safety"
+                    }
+                    resetSafetyFeedbackRunnable = reset
+                    mainHandler.postDelayed(reset, 2600L)
+                } else {
+                    btn.text = "Check Screen Safety"
+                }
+            }
+        }
     }
 
     private fun runOnMain(block: () -> Unit) {

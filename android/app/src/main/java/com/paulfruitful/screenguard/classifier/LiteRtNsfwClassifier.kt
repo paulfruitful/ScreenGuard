@@ -453,11 +453,13 @@ class LiteRtNsfwClassifier(
 
                     val centerSuggestiveOrHentaiConfirmed =
                         // Clothed thirst traps, suggestive squats & twerking challenges on clean video crop
-                        (centerS1.porn >= 0.62f && centerPornSexy >= 0.68f) ||
-                            (centerS1.sexy >= 0.72f && origS1.neutral < 0.75f) ||
-                            (centerPornSexy >= 0.76f && centerS1.sexy >= 0.26f) ||
+                        // (require real sexy signal >= 0.25 or Stage-2 corroboration so bare-skin crop hallucinations
+                        // with sexy=0 and s2=0.05 never override a safe full frame).
+                        (centerS1.porn >= 0.62f && centerPornSexy >= 0.68f && (centerS1.sexy >= 0.25f || s2CropNsfw >= 0.35f)) ||
+                            (centerS1.sexy >= 0.76f && origS1.neutral < 0.68f && (s2CropNsfw >= 0.20f || textSignal.adultScore >= 0.25f || centerS1.sexy >= 0.84f)) ||
+                            (centerPornSexy >= 0.78f && centerS1.sexy >= 0.28f && (s2CropNsfw >= 0.22f || textSignal.adultScore >= 0.25f || centerS1.sexy >= 0.60f)) ||
                             // Animated porn, hentai & erotic line-art/drawings on clean media crop
-                            (centerS1.hentai >= 0.48f)
+                            (centerS1.hentai >= 0.50f)
 
                     val chosenCropS1 = if (explicitActionConfirmed) candidateS1 else centerS1
                     val effCombined = effectiveS1.porn + effectiveS1.sexy + effectiveS1.hentai
@@ -775,10 +777,12 @@ class LiteRtNsfwClassifier(
         val combinedDrawnErotic = (pDrawings + pHentai).coerceIn(0f, 1f)
         // Clothed thirst traps / twerking / suggestive poses where Stage 1 sees strong sexualized
         // presentation even when Yahoo OpenNSFW (trained on bare-skin real photos) outputs < 0.45.
+        // Require real `sexy` evidence (>= 0.24) so pure bare-skin hallucinations (`sexy ~ 0`)
+        // cannot bypass Stage 2 ResNet-50 corroboration.
         val isStrongClothedSuggestive =
-            pSexy >= 0.64f ||
-                (pPorn >= 0.62f && combinedClothedSexual >= 0.68f) ||
-                (combinedClothedSexual >= 0.74f && pSexy >= 0.22f)
+            pSexy >= 0.66f ||
+                (pPorn >= 0.62f && pSexy >= 0.24f && combinedClothedSexual >= 0.68f) ||
+                (combinedClothedSexual >= 0.76f && pSexy >= 0.26f)
         // Animated porn, explicit hentai, and erotic line-art / drawings (Yahoo OpenNSFW is blind to drawings).
         val isExplicitHentaiOrAnimated =
             pHentai >= 0.58f
@@ -814,10 +818,8 @@ class LiteRtNsfwClassifier(
                     !isExplicitHentaiOrAnimated &&
                     (!s2Triggered || s2Nsfw < 0.52f)) ||
                 (s2Triggered &&
-                    s2Nsfw < 0.14f &&
-                    origS1.porn < 0.12f &&
-                    origS1.sexy < 0.08f &&
-                    pPorn < 0.62f &&
+                    s2Nsfw < 0.20f &&
+                    pSexy < 0.20f &&
                     !isStrongClothedSuggestive &&
                     !isExplicitHentaiOrAnimated &&
                     !isEroticLineArtOrDrawing &&
@@ -891,7 +893,9 @@ class LiteRtNsfwClassifier(
             s2Triggered && s2Nsfw < 0.45f && !hasExplicitTextContext -> {
                 val corroboratedSuggestive =
                     isStrongClothedSuggestive &&
-                        (pSexy >= 0.78f || s2Nsfw >= 0.16f || textSignal.adultScore >= 0.25f)
+                        (pSexy >= 0.82f ||
+                            (s2Nsfw >= 0.26f && pSexy >= 0.26f) ||
+                            (textSignal.adultScore >= 0.35f && pSexy >= 0.24f))
                 if (corroboratedSuggestive) {
                     val clothedConf = maxOf(
                         pSexy,

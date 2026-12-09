@@ -105,6 +105,61 @@ object MultimodalFusionEngine {
             )
         }
 
+        // 1a-2. Flat/Dark UI or Cool Non-Human Screen Heuristic Veto:
+        // Suppresses false alarms on dark-mode apps, menus, black video transitions, blue skies,
+        // sports pitches, and code/document screens when there is no explicit text or dual-model porn.
+        val heuristics = ctx.safeHeuristics
+        if (ctx.executed &&
+            heuristics.executed &&
+            heuristics.isConfirmedSafeUiOrCoolScene &&
+            !isOverwhelminglyExplicit &&
+            v.hentaiScore < 0.48f &&
+            nlp.explicitSexualProb < 0.40f &&
+            nlp.suggestivePromoProb < 0.40f &&
+            !nlp.explicitPornDomainDetected &&
+            c.hardcoreKeywordScore < 0.35f
+        ) {
+            val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
+            return FusedMultimodalDecision(
+                finalCategory = ContentCategory.NON_EXPLICIT.name,
+                finalConfidence = maxOf(v.neutralScore + v.drawingsScore, 0.86f).coerceIn(0f, 1f),
+                shouldIntervene = false,
+                primaryModality = "VISUAL",
+                corroboratingModalities = listOf("SAFE_FRAME_HEURISTIC_VETO"),
+                uncertaintyPreserved = false,
+                dialogueOnlySuppressed = true,
+                fusionExplanation = "Flat/dark UI or cool non-human screen veto applied (flat=${"%.0f".format(heuristics.flatOrDarkRatio * 100)}%, warm=${"%.0f".format(heuristics.warmSpectrumRatio * 100)}%)",
+                decisionDurationMs = dur
+            )
+        }
+
+        // 1a-3. Text-Dense Chat / Article / Comments UI Veto:
+        // Screens dominated by readable non-sexual text blocks (chats, news articles, comment threads)
+        // must not falsely block unless overwhelming dual-model explicit imagery is present.
+        if (ctx.executed &&
+            ctx.ocrBlockCount >= 5 &&
+            ctx.ocrCharCount >= 55 &&
+            !isOverwhelminglyExplicit &&
+            v.hentaiScore < 0.50f &&
+            nlp.explicitSexualProb < 0.35f &&
+            nlp.suggestivePromoProb < 0.35f &&
+            !nlp.explicitPornDomainDetected &&
+            c.hardcoreKeywordScore < 0.35f
+        ) {
+            val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
+            return FusedMultimodalDecision(
+                finalCategory = ContentCategory.NON_EXPLICIT.name,
+                finalConfidence = maxOf(v.neutralScore + v.drawingsScore, 0.84f).coerceIn(0f, 1f),
+                shouldIntervene = false,
+                primaryModality = "VISUAL",
+                corroboratingModalities = listOf("TEXT_DENSE_UI_VETO"),
+                uncertaintyPreserved = false,
+                dialogueOnlySuppressed = true,
+                fusionExplanation = "Text-dense non-sexual UI veto applied (${ctx.ocrBlockCount} blocks, ${ctx.ocrCharCount} chars)",
+                decisionDurationMs = dur
+            )
+        }
+
         // 1b. Benign Non-Sexual Context Veto (Accessibility + ML Kit OCR + On-Device NLP):
         // Dampens borderline SUGGESTIVE / UNCERTAIN / low-porn frames when NLP or caption context
         // clearly identifies non-sexual content (tailoring, gym, MMA, medical, parenting, faith).

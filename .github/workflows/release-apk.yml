@@ -82,8 +82,25 @@ jobs:
         working-directory: android
         run: ./gradlew testDebugUnitTest --no-daemon
 
+      - name: Decode release signing keystore (if configured)
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          if [ -n "${SIGNING_KEYSTORE_BASE64}" ]; then
+            echo "${SIGNING_KEYSTORE_BASE64}" | base64 --decode > android/app/release.keystore
+            echo "SIGNING_STORE_FILE=release.keystore" >> "$GITHUB_ENV"
+            echo "Release signing keystore configured."
+          else
+            echo "WARNING: SIGNING_KEYSTORE_BASE64 secret not set; falling back to debug keystore (may trigger Play Protect warnings)."
+          fi
+
       - name: Build Release APK
         working-directory: android
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Stage release APK

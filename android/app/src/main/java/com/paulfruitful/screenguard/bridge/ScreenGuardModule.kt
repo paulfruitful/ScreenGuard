@@ -1242,11 +1242,29 @@ class ScreenGuardModule(
             val context = reactContext.applicationContext
             val pm = context.packageManager
             val selfPackage = context.packageName
-            val entries = mutableListOf<Triple<String, String, Boolean>>()
+            val seen = linkedMapOf<String, Triple<String, String, Boolean>>()
+            // Query launchable apps via <queries> (no QUERY_ALL_PACKAGES permission needed)
+            val launcherIntent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+                addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+            }
+            val launchable = pm.queryIntentActivities(launcherIntent, android.content.pm.PackageManager.MATCH_ALL)
+            for (ri in launchable) {
+                val appInfo = ri.activityInfo?.applicationInfo ?: continue
+                val packageName = appInfo.packageName ?: continue
+                if (packageName == selfPackage || seen.containsKey(packageName)) continue
+                val label = try {
+                    pm.getApplicationLabel(appInfo).toString()
+                } catch (_: Exception) {
+                    packageName
+                }
+                val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                    (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                seen[packageName] = Triple(packageName, label, isSystem)
+            }
             val installed = pm.getInstalledPackages(0)
             for (pkgInfo in installed) {
                 val packageName = pkgInfo.packageName ?: continue
-                if (packageName == selfPackage) {
+                if (packageName == selfPackage || seen.containsKey(packageName)) {
                     continue
                 }
                 val appInfo = pkgInfo.applicationInfo ?: continue
@@ -1257,8 +1275,9 @@ class ScreenGuardModule(
                 }
                 val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
                     (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
-                entries.add(Triple(packageName, label, isSystem))
+                seen[packageName] = Triple(packageName, label, isSystem)
             }
+            val entries = seen.values.toMutableList()
             // User apps first, then alphabetical by label (case-insensitive).
             entries.sortWith(
                 compareBy<Triple<String, String, Boolean>> { it.third }

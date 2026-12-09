@@ -103,6 +103,7 @@ object ProtectionCoordinator {
                     appContext = ctx,
                     onReturnToSafetyClicked = { reason -> handleReturnToSafety(reason) },
                     onCoolOffClicked = { reason -> handleOpenCoolOff(reason) },
+                    onCheckScreenSafetyClicked = { reason -> handleCheckScreenSafety(reason) },
                     onOpenScriptureClicked = { reason, verse -> handleOpenScripture(reason, verse) },
                     onDismissClicked = { reason -> handleManualDismiss(reason) }
                 )
@@ -212,6 +213,9 @@ object ProtectionCoordinator {
             overlayController?.isVisible() == true
         ) {
             if (decision.directive == DecisionDirective.CLEAR_PROTECTION) {
+                if (result.frameHash.isNotBlank()) {
+                    ProactiveShieldGate.recordClearedSafeFrame(pkg, result.frameHash)
+                }
                 overlayController?.fadeOutProtection()
                 LocalStorage.recordAutoRecovery(context)
                 LocalStorage.appendActivityLog(
@@ -504,6 +508,59 @@ object ProtectionCoordinator {
                 detail = "Closed and shut down ${reason.appLabel} ($targetPkg) and returned to safe Home.",
                 packageName = targetPkg
             )
+        )
+    }
+
+    private fun handleCheckScreenSafety(reason: ProtectionReason) {
+        val ctx = appContext ?: return
+        val targetPkg = reason.packageName.ifBlank { activeProtectedPackage }
+        val targetWinId = if (reason.windowId >= 0) reason.windowId else activeProtectedWindowId
+        val service = ScreenGuardAccessibilityService.getActiveInstance()
+        if (service == null) {
+            overlayController?.setCheckSafetyFeedback(
+                checking = false,
+                statusText = "Accessibility service unavailable"
+            )
+            return
+        }
+        overlayController?.setCheckSafetyFeedback(checking = true)
+        service.triggerManualScreenSafetyRecheck(
+            targetPkg = targetPkg,
+            targetWinId = targetWinId
+        )
+    }
+
+    fun onManualSafetyRecheckCleared(
+        context: Context,
+        packageName: String,
+        frameHash: String,
+        reasonDetail: String
+    ) {
+        init(context)
+        if (frameHash.isNotBlank()) {
+            ProactiveShieldGate.recordClearedSafeFrame(packageName, frameHash)
+        }
+        decisionEngine.resetAll()
+        overlayController?.setCheckSafetyFeedback(checking = false, statusText = null)
+        overlayController?.fadeOutProtection()
+        LocalStorage.recordAutoRecovery(context)
+        LocalStorage.appendActivityLog(
+            context,
+            ActivityLogRecord(
+                type = "SERVICE_STATE",
+                title = "Protective Shield Cleared (Screen Safety Recheck Passed)",
+                detail = "User-requested safety check confirmed safe content in $packageName ($reasonDetail).",
+                packageName = packageName
+            )
+        )
+        clearActiveMetadata()
+        EventBridge.emitProtectionStateChanged(getActivitySummary(context))
+    }
+
+    fun onManualSafetyRecheckStillUnsafe(statusMessage: String) {
+        overlayController?.setCheckSafetyFeedback(
+            checking = false,
+            statusText = statusMessage
         )
     }
 
