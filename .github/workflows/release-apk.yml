@@ -103,11 +103,65 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --no-daemon
 
-      - name: Stage release APK
+      - name: Stage release APK (with v3 Key Rotation lineage when release keystore is configured)
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         shell: bash
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk "${{ steps.meta.outputs.apk_name }}"
-          ls -lh "${{ steps.meta.outputs.apk_name }}"
+          APK_OUT="${{ steps.meta.outputs.apk_name }}"
+          RAW_APK="android/app/build/outputs/apk/release/app-release.apk"
+
+          if [ -f "android/app/release.keystore" ] && [ -f "android/app/debug.keystore" ]; then
+            SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+            BUILD_TOOLS_DIR="$(ls -1d "${SDK_DIR}"/build-tools/* | sort -V | tail -n 1)"
+            APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+            ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+            echo "Using Android build-tools: ${BUILD_TOOLS_DIR}"
+
+            # Generate APK Signature Scheme v3 proof-of-rotation lineage (debug.keystore -> release.keystore)
+            # so existing users (including locked/Uninstall-Protection installs on Android 11-17)
+            # can upgrade in-place without uninstalling!
+            "${APKSIGNER}" rotate \
+              --out android/app/signing_lineage.bin \
+              --old-signer \
+                --ks android/app/debug.keystore \
+                --ks-key-alias androiddebugkey \
+                --ks-pass pass:android \
+                --key-pass pass:android \
+              --new-signer \
+                --ks android/app/release.keystore \
+                --ks-key-alias "${SIGNING_KEY_ALIAS}" \
+                --ks-pass "env:SIGNING_STORE_PASSWORD" \
+                --key-pass "env:SIGNING_KEY_PASSWORD"
+
+            "${ZIPALIGN}" -f -p 4 "${RAW_APK}" android/app/app-release-aligned.apk
+
+            "${APKSIGNER}" sign \
+              --ks android/app/debug.keystore \
+              --ks-key-alias androiddebugkey \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --next-signer \
+              --ks android/app/release.keystore \
+              --ks-key-alias "${SIGNING_KEY_ALIAS}" \
+              --ks-pass "env:SIGNING_STORE_PASSWORD" \
+              --key-pass "env:SIGNING_KEY_PASSWORD" \
+              --lineage android/app/signing_lineage.bin \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --rotation-min-sdk-version 28 \
+              --out "${APK_OUT}" \
+              android/app/app-release-aligned.apk
+
+            "${APKSIGNER}" verify --verbose --print-certs "${APK_OUT}"
+          else
+            cp "${RAW_APK}" "${APK_OUT}"
+          fi
+          ls -lh "${APK_OUT}"
+          sha256sum "${APK_OUT}"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
