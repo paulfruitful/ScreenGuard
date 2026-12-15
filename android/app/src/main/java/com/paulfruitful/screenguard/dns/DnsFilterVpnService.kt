@@ -14,6 +14,7 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.paulfruitful.screenguard.MainActivity
 import com.paulfruitful.screenguard.accessibility.AccessibilityDisconnectAlertManager
+import com.paulfruitful.screenguard.accessibility.PermissionTamperObserver
 import com.paulfruitful.screenguard.accountability.AccountabilityManager
 import com.paulfruitful.screenguard.bridge.EventBridge
 import com.paulfruitful.screenguard.R
@@ -149,6 +150,7 @@ class DnsFilterVpnService : VpnService() {
         }
         // serviceRunning is set only after builder.establish() succeeds.
         if (running.compareAndSet(false, true)) {
+            PermissionTamperObserver.start(applicationContext)
             startFilter()
             startAccessibilityWatchdog()
         } else {
@@ -506,12 +508,12 @@ class DnsFilterVpnService : VpnService() {
                         AccessibilityDisconnectAlertManager.checkAndAlertIfDisconnected(
                             applicationContext
                         )
-                        Thread.sleep(45_000L)
+                        Thread.sleep(20_000L)
                     } catch (_: InterruptedException) {
                         break
                     } catch (_: Exception) {
                         try {
-                            Thread.sleep(45_000L)
+                            Thread.sleep(20_000L)
                         } catch (_: InterruptedException) {
                             break
                         }

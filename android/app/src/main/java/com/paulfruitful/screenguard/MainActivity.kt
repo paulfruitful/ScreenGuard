@@ -12,6 +12,8 @@ import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
+import com.paulfruitful.screenguard.accessibility.AccessibilityDisconnectAlertManager
+import com.paulfruitful.screenguard.accessibility.ProtectionHealthJobService
 
 class MainActivity : ReactActivity() {
 
@@ -24,6 +26,12 @@ class MainActivity : ReactActivity() {
         super.onCreate(savedInstanceState)
         configureSystemBars()
         requestNotificationPermissionIfNeeded()
+        ProtectionHealthJobService.ensurePeriodicScheduled(applicationContext)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AccessibilityDisconnectAlertManager.checkAndAlertIfDisconnected(applicationContext)
     }
 
     private fun configureSystemBars() {

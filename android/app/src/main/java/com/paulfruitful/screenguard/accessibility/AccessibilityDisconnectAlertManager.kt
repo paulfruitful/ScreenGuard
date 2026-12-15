@@ -12,6 +12,9 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,20 +29,26 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import com.paulfruitful.screenguard.accountability.AccountabilityManager
+import com.paulfruitful.screenguard.admin.DeviceAdminController
+import com.paulfruitful.screenguard.storage.ActivityLogRecord
 import com.paulfruitful.screenguard.storage.LocalStorage
 
 /**
- * Monitors AccessibilityService connectivity and displays an urgent protective-shield-styled
- * recovery alert (both a full-screen WindowManager shield overlay when SYSTEM_ALERT_WINDOW is
- * granted AND a high-priority urgent notification backed by [AccessibilityAlertActivity])
- * whenever Android or an OEM task killer disconnects Screen Guard.
+ * Monitors AccessibilityService & Display Over Other Apps connectivity and displays an urgent
+ * protective-shield-styled recovery alert (both a full-screen WindowManager shield overlay when
+ * SYSTEM_ALERT_WINDOW is granted AND a high-priority alarm-channel notification backed by
+ * [AccessibilityAlertActivity]) whenever Android/OEM kills the service or a permission is revoked.
  */
 object AccessibilityDisconnectAlertManager {
 
-    private const val URGENT_CHANNEL_ID = "screenguard_urgent_accessibility_alert"
+    private const val URGENT_CHANNEL_ID = "screenguard_urgent_accessibility_alert_v2"
+    private const val LEGACY_URGENT_CHANNEL_ID = "screenguard_urgent_accessibility_alert"
     private const val URGENT_NOTIFICATION_ID = 4109
-    private const val SNOOZE_DURATION_MS = 5 * 60 * 1000L
-    private const val MIN_ALERT_INTERVAL_MS = 45_000L
+    private const val MIN_ALERT_INTERVAL_MS = 20_000L
+
+    const val EXTRA_AUTO_OPEN_SETTINGS = "extra_auto_open_settings"
+    const val EXTRA_FAULT_KIND = "extra_fault_kind"
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -59,74 +68,145 @@ object AccessibilityDisconnectAlertManager {
     private var isOverlayShowing: Boolean = false
 
     @Volatile
+    private var currentOverlayFaultKind: AlertFaultKind = AlertFaultKind.NONE
+
+    @Volatile
+    private var currentOverlayAllowSnooze: Boolean = true
+
+    @Volatile
     var activeAlertActivity: AccessibilityAlertActivity? = null
 
     /**
-     * Checks whether Screen Guard protection is supposed to be active while the
-     * AccessibilityService is disconnected (e.g., placed into Android's `Crashed services`
-     * by Xiaomi HyperOS OneKeyClean). If so, raises the urgent shield alert.
+     * Evaluates Accessibility + Display Over Other Apps health and raises urgent alerts,
+     * 1-minute reset grace handling, and DevicePolicyManager.lockNow() on locked revocations.
      */
     fun checkAndAlertIfDisconnected(
         context: Context,
         forceImmediate: Boolean = false
     ): Boolean {
         val appCtx = context.applicationContext
+        try {
+            LocalStorage.init(appCtx)
+            AccountabilityManager.init(appCtx)
+        } catch (_: Exception) {
+            return false
+        }
+
         val prefs = try {
             LocalStorage.getPreferences(appCtx)
         } catch (_: Exception) {
             return false
         }
 
-        if (!prefs.protectionEnabled) {
-            dismissAllAlerts(appCtx)
-            return false
-        }
-
         val isConnected = ScreenGuardAccessibilityService.isServiceConnected()
-        if (isConnected) {
-            dismissAllAlerts(appCtx)
-            return false
-        }
-
         val isEnabledInSettings =
             ScreenGuardAccessibilityService.isAccessibilityServiceEnabledInSettings(appCtx)
-        if (!isEnabledInSettings) {
-            // User has not completed initial setup yet (or intentionally disabled the permission)
-            return false
+        val overlayGranted = canDrawSystemOverlay(appCtx)
+        val lockActive = AccountabilityManager.isLockActive(appCtx)
+        val adminActive = DeviceAdminController.isAdminActive(appCtx)
+
+        if (isConnected || isEnabledInSettings) {
+            LocalStorage.markProtectionSetupCompleted(appCtx)
         }
 
         val now = System.currentTimeMillis()
-        if (!forceImmediate) {
-            if (now < snoozedUntilMs) {
-                // Keep the urgent notification visible in the shade, but respect overlay snooze
-                postUrgentNotification(appCtx)
-                return true
-            }
-            if ((now - lastAlertShownMs) < MIN_ALERT_INTERVAL_MS && isOverlayShowing) {
-                return true
-            }
+        val decision = AccessibilityAlertPolicy.evaluate(
+            AlertPolicyInput(
+                protectionEnabled = prefs.protectionEnabled,
+                lockActive = lockActive,
+                hasCompletedSetup = LocalStorage.hasCompletedProtectionSetup(appCtx),
+                accessibilityEnabledInSettings = isEnabledInSettings,
+                serviceConnected = isConnected,
+                overlayGranted = overlayGranted,
+                deviceAdminActive = adminActive,
+                nowMs = now,
+                graceUntilMs = LocalStorage.getAlertGraceUntilMs(appCtx),
+                snoozedUntilMs = snoozedUntilMs,
+                lastAlertShownMs = lastAlertShownMs,
+                isOverlayShowing = isOverlayShowing,
+                tamperLockTriggered = LocalStorage.isTamperLockTriggered(appCtx),
+                forceImmediate = forceImmediate,
+                minAlertIntervalMs = MIN_ALERT_INTERVAL_MS
+            )
+        )
+
+        if (decision.clearTamperLockFlag) {
+            LocalStorage.setTamperLockTriggered(appCtx, false)
+        }
+        if (decision.clearGracePeriod) {
+            LocalStorage.setAlertGraceUntilMs(appCtx, 0L)
         }
 
-        lastAlertShownMs = now
-        postUrgentNotification(appCtx)
-
-        if (canDrawSystemOverlay(appCtx)) {
-            showUrgentShieldOverlay(appCtx)
+        if (decision.shouldDismissAll) {
+            dismissAllAlerts(appCtx)
+            ProtectionHealthJobService.cancelRecoveryChecks(appCtx)
+            return false
         }
+
+        if (!decision.shouldAlert) {
+            return false
+        }
+
+        if (decision.shouldTriggerDeviceLockNow) {
+            LocalStorage.setTamperLockTriggered(appCtx, true)
+            LocalStorage.appendActivityLog(
+                appCtx,
+                ActivityLogRecord(
+                    type = "ACCOUNTABILITY",
+                    title = "Protection Lock: Screen Locked on Permission Change",
+                    detail = "Fault detected (${decision.faultKind}) while Protection Lock and Device Admin were active. DevicePolicyManager.lockNow() triggered.",
+                    packageName = appCtx.packageName
+                )
+            )
+            DeviceAdminController.lockNow(appCtx)
+        }
+
+        if (decision.shouldPostNotification) {
+            postUrgentNotification(appCtx, decision.faultKind, lockActive)
+        }
+
+        if (decision.shouldShowOverlay) {
+            lastAlertShownMs = now
+            showUrgentShieldOverlay(appCtx, decision.faultKind, decision.allowSnoozeButton)
+        }
+
+        val graceUntil = LocalStorage.getAlertGraceUntilMs(appCtx)
+        val nextCheckDelay = if (now < graceUntil) {
+            (graceUntil - now + 1_000L).coerceIn(5_000L, 62_000L)
+        } else {
+            MIN_ALERT_INTERVAL_MS
+        }
+        ProtectionHealthJobService.scheduleRecoveryCheck(appCtx, delayMs = nextCheckDelay)
         return true
     }
 
     /**
      * Called when [ScreenGuardAccessibilityService.onServiceConnected] fires.
-     * Immediately clears any urgent shield overlay, activity, and notification.
+     * Clears alerts only if Display Over Other Apps is also healthy; otherwise updates alerts.
      */
     fun onServiceReconnected(context: Context) {
+        val appCtx = context.applicationContext
         snoozedUntilMs = 0L
-        dismissAllAlerts(context.applicationContext)
+        LocalStorage.init(appCtx)
+        LocalStorage.markProtectionSetupCompleted(appCtx)
+        if (canDrawSystemOverlay(appCtx)) {
+            LocalStorage.setTamperLockTriggered(appCtx, false)
+            LocalStorage.setAlertGraceUntilMs(appCtx, 0L)
+            dismissAllAlerts(appCtx)
+            ProtectionHealthJobService.cancelRecoveryChecks(appCtx)
+        } else {
+            checkAndAlertIfDisconnected(appCtx, forceImmediate = true)
+        }
     }
 
     fun snoozeOverlay(context: Context) {
-        snoozedUntilMs = System.currentTimeMillis() + SNOOZE_DURATION_MS
+        val appCtx = context.applicationContext
+        AccountabilityManager.init(appCtx)
+        if (AccountabilityManager.isLockActive(appCtx)) {
+            // Snoozing is disabled while Protection Lock is active.
+            return
+        }
+        snoozedUntilMs = System.currentTimeMillis() + AccessibilityAlertPolicy.UNLOCKED_SNOOZE_DURATION_MS
         hideUrgentShieldOverlay()
         activeAlertActivity?.finish()
         activeAlertActivity = null
@@ -148,17 +228,86 @@ object AccessibilityDisconnectAlertManager {
         }
     }
 
-    fun openAccessibilitySettings(context: Context) {
-        // Snooze for 90 seconds while the user toggles the switch OFF and ON so the overlay
-        // does not cover Android Settings while they are fixing it.
-        snoozedUntilMs = System.currentTimeMillis() + 90_000L
+    /**
+     * Grants a 1-minute grace period so the user can toggle the permission back ON in Settings
+     * without the shield overlay covering Settings or DevicePolicyManager.lockNow() re-firing.
+     */
+    fun beginResetGracePeriod(context: Context) {
+        val appCtx = context.applicationContext
+        LocalStorage.init(appCtx)
+        val graceUntil = System.currentTimeMillis() + AccessibilityAlertPolicy.LOCKED_RESET_GRACE_PERIOD_MS
+        LocalStorage.setAlertGraceUntilMs(appCtx, graceUntil)
+        snoozedUntilMs = graceUntil
         hideUrgentShieldOverlay()
+        ProtectionHealthJobService.scheduleRecoveryCheck(
+            appCtx,
+            delayMs = AccessibilityAlertPolicy.LOCKED_RESET_GRACE_PERIOD_MS + 1_000L
+        )
+    }
+
+    fun openAccessibilitySettings(context: Context) {
+        val appCtx = context.applicationContext
+        beginResetGracePeriod(appCtx)
         try {
             val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
-            context.applicationContext.startActivity(intent)
+            appCtx.startActivity(intent)
         } catch (_: Exception) {
+        }
+    }
+
+    fun openOverlaySettings(context: Context) {
+        val appCtx = context.applicationContext
+        beginResetGracePeriod(appCtx)
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${appCtx.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+            } else {
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${appCtx.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+            }
+            appCtx.startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                appCtx.startActivity(fallback)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun openRepairSettings(context: Context, faultKind: AlertFaultKind) {
+        if (faultKind == AlertFaultKind.OVERLAY_DISABLED) {
+            openOverlaySettings(context)
+        } else {
+            openAccessibilitySettings(context)
+        }
+    }
+
+    fun resolveCurrentFaultKind(context: Context): AlertFaultKind {
+        val appCtx = context.applicationContext
+        val a11yEnabled = ScreenGuardAccessibilityService.isAccessibilityServiceEnabledInSettings(appCtx)
+        val connected = ScreenGuardAccessibilityService.isServiceConnected()
+        val overlayGranted = canDrawSystemOverlay(appCtx)
+        return when {
+            !a11yEnabled && !overlayGranted -> AlertFaultKind.BOTH_DISABLED
+            !a11yEnabled -> AlertFaultKind.ACCESSIBILITY_DISABLED
+            !connected && !overlayGranted -> AlertFaultKind.BOTH_DISABLED
+            !connected -> AlertFaultKind.SERVICE_CRASHED_OR_STOPPED
+            !overlayGranted -> AlertFaultKind.OVERLAY_DISABLED
+            else -> AlertFaultKind.NONE
         }
     }
 
@@ -170,14 +319,26 @@ object AccessibilityDisconnectAlertManager {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return
+            try {
+                nm.deleteNotificationChannel(LEGACY_URGENT_CHANNEL_ID)
+            } catch (_: Exception) {
+            }
             if (nm.getNotificationChannel(URGENT_CHANNEL_ID) == null) {
+                val alarmSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
                 val channel = NotificationChannel(
                     URGENT_CHANNEL_ID,
                     "Urgent Protection Alerts",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "Alerts you immediately if your phone stops Screen Guard Accessibility"
+                    description = "Alerts you immediately if Screen Guard Accessibility or Display Over Apps is stopped"
                     enableVibration(true)
+                    vibrationPattern = longArrayOf(0L, 350L, 200L, 350L)
+                    setSound(alarmSound, audioAttrs)
                     setShowBadge(true)
                     lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
                 }
@@ -186,7 +347,11 @@ object AccessibilityDisconnectAlertManager {
         }
     }
 
-    fun postUrgentNotification(context: Context) {
+    fun postUrgentNotification(
+        context: Context,
+        faultKind: AlertFaultKind = AlertFaultKind.SERVICE_CRASHED_OR_STOPPED,
+        lockActive: Boolean = false
+    ) {
         try {
             ensureUrgentChannel(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -199,6 +364,7 @@ object AccessibilityDisconnectAlertManager {
             }
 
             val shieldActivityIntent = Intent(context, AccessibilityAlertActivity::class.java).apply {
+                putExtra(EXTRA_FAULT_KIND, faultKind.name)
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -212,36 +378,72 @@ object AccessibilityDisconnectAlertManager {
                 pendingFlags
             )
 
-            val settingsIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val actionActivityIntent = Intent(context, AccessibilityAlertActivity::class.java).apply {
+                putExtra(EXTRA_FAULT_KIND, faultKind.name)
+                putExtra(EXTRA_AUTO_OPEN_SETTINGS, true)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
             }
-            val settingsPi = PendingIntent.getActivity(
+            val settingsActionPi = PendingIntent.getActivity(
                 context,
                 4110,
-                settingsIntent,
+                actionActivityIntent,
                 pendingFlags
             )
 
+            val title = when (faultKind) {
+                AlertFaultKind.OVERLAY_DISABLED ->
+                    "URGENT: Display Over Other Apps Turned Off"
+                AlertFaultKind.BOTH_DISABLED ->
+                    "URGENT: Screen Guard Permissions Turned Off"
+                AlertFaultKind.ACCESSIBILITY_DISABLED ->
+                    if (lockActive) {
+                        "URGENT: Accessibility Turned Off (Locked)"
+                    } else {
+                        "URGENT: Screen Guard Accessibility Disabled"
+                    }
+                else -> "URGENT: Screen Guard Protection Stopped"
+            }
+            val body = when (faultKind) {
+                AlertFaultKind.OVERLAY_DISABLED ->
+                    "Display Over Other Apps was turned off. Tap to restore it within 1 minute."
+                AlertFaultKind.BOTH_DISABLED ->
+                    "Both Accessibility and Display Over Other Apps are off. Tap to restore protection."
+                AlertFaultKind.ACCESSIBILITY_DISABLED ->
+                    "Accessibility was turned off. Tap Reset Accessibility Now (1-minute grace window) to turn Screen Guard back ON."
+                else ->
+                    "Your phone stopped Screen Guard in the background. Tap Reset Accessibility Now, toggle Screen Guard OFF, then back ON."
+            }
+            val actionLabel = if (faultKind == AlertFaultKind.OVERLAY_DISABLED) {
+                "Restore Display Over Apps"
+            } else {
+                "Reset Accessibility Now"
+            }
+
+            val alarmSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+
             val notification = NotificationCompat.Builder(context, URGENT_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("URGENT: Screen Guard Protection Stopped")
-                .setContentText("Your phone closed Accessibility. Tap to toggle Screen Guard OFF then ON.")
-                .setStyle(
-                    NotificationCompat.BigTextStyle().bigText(
-                        "Your phone stopped Screen Guard in the background. Open Accessibility Settings, toggle Screen Guard OFF, then back ON to restore protection."
-                    )
-                )
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setSound(alarmSound)
+                .setVibrate(longArrayOf(0L, 350L, 200L, 350L))
                 .setOngoing(true)
                 .setAutoCancel(false)
                 .setContentIntent(fullScreenPi)
                 .setFullScreenIntent(fullScreenPi, true)
                 .addAction(
                     android.R.drawable.ic_menu_manage,
-                    "Reset Accessibility Now",
-                    settingsPi
+                    actionLabel,
+                    settingsActionPi
                 )
                 .build()
 
@@ -250,11 +452,32 @@ object AccessibilityDisconnectAlertManager {
         }
     }
 
-    fun showUrgentShieldOverlay(context: Context) {
+    fun showUrgentShieldOverlay(
+        context: Context,
+        faultKind: AlertFaultKind = AlertFaultKind.SERVICE_CRASHED_OR_STOPPED,
+        allowSnoozeButton: Boolean = true
+    ) {
         val appCtx = context.applicationContext
         if (!canDrawSystemOverlay(appCtx)) return
         mainHandler.post {
-            if (isOverlayShowing && alertOverlayView != null) return@post
+            val needsRebuild = isOverlayShowing &&
+                alertOverlayView != null &&
+                (currentOverlayFaultKind != faultKind || currentOverlayAllowSnooze != allowSnoozeButton)
+            if (isOverlayShowing && alertOverlayView != null && !needsRebuild) return@post
+
+            if (needsRebuild) {
+                val oldView = alertOverlayView
+                val oldWm = attachedWindowManager
+                if (oldView != null && oldWm != null) {
+                    try {
+                        oldWm.removeViewImmediate(oldView)
+                    } catch (_: Exception) {
+                    }
+                }
+                alertOverlayView = null
+                isOverlayShowing = false
+            }
+
             val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
             val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -281,7 +504,9 @@ object AccessibilityDisconnectAlertManager {
 
             val view = buildShieldAlertView(
                 context = appCtx,
-                onResetClicked = { openAccessibilitySettings(appCtx) },
+                faultKind = faultKind,
+                allowSnoozeButton = allowSnoozeButton,
+                onResetClicked = { openRepairSettings(appCtx, faultKind) },
                 onSnoozeClicked = { snoozeOverlay(appCtx) }
             )
             try {
@@ -293,6 +518,8 @@ object AccessibilityDisconnectAlertManager {
                 view.animate().alpha(1f).setDuration(160L).start()
                 alertOverlayView = view
                 attachedWindowManager = wm
+                currentOverlayFaultKind = faultKind
+                currentOverlayAllowSnooze = allowSnoozeButton
                 isOverlayShowing = true
             } catch (_: Exception) {
                 isOverlayShowing = false
@@ -317,6 +544,7 @@ object AccessibilityDisconnectAlertManager {
             alertOverlayView = null
             attachedWindowManager = null
             isOverlayShowing = false
+            currentOverlayFaultKind = AlertFaultKind.NONE
         }
     }
 
@@ -326,6 +554,8 @@ object AccessibilityDisconnectAlertManager {
      */
     fun buildShieldAlertView(
         context: Context,
+        faultKind: AlertFaultKind = AlertFaultKind.SERVICE_CRASHED_OR_STOPPED,
+        allowSnoozeButton: Boolean = true,
         onResetClicked: () -> Unit,
         onSnoozeClicked: () -> Unit
     ): FrameLayout {
@@ -361,8 +591,13 @@ object AccessibilityDisconnectAlertManager {
         card.addView(shieldLogo)
 
         // 2. Urgent Alert Pill
+        val badgeText = if (!allowSnoozeButton) {
+            "!  Protection Locked — Action Required"
+        } else {
+            "!  Protection Interrupted"
+        }
         val badge = TextView(context).apply {
-            text = "!  Protection Interrupted"
+            text = badgeText
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(Color.parseColor("#FFFFFF"))
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -383,8 +618,14 @@ object AccessibilityDisconnectAlertManager {
         card.addView(badge)
 
         // 3. Heading
+        val headingText = when (faultKind) {
+            AlertFaultKind.OVERLAY_DISABLED -> "Restore Display Over Other Apps"
+            AlertFaultKind.ACCESSIBILITY_DISABLED -> "Re-enable Screen Guard Accessibility"
+            AlertFaultKind.BOTH_DISABLED -> "Restore Screen Guard Permissions"
+            else -> "Reconnect Screen Guard Protection"
+        }
         val heading = TextView(context).apply {
-            text = "Reconnect Screen Guard Protection"
+            text = headingText
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20.5f)
             setTextColor(Color.parseColor("#0F1F4B"))
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -399,8 +640,18 @@ object AccessibilityDisconnectAlertManager {
         card.addView(heading)
 
         // 4. Supporting Subtitle
+        val subtitleText = when (faultKind) {
+            AlertFaultKind.OVERLAY_DISABLED ->
+                "Display Over Other Apps was turned off. Screen Guard requires this permission to shield your screen."
+            AlertFaultKind.ACCESSIBILITY_DISABLED ->
+                "Screen Guard Accessibility was turned off. You have a 1-minute grace period after tapping Reset to toggle it back ON."
+            AlertFaultKind.BOTH_DISABLED ->
+                "Accessibility and Display Over Other Apps were turned off. Restore Accessibility first, then Display Over Other Apps."
+            else ->
+                "Your phone stopped the Screen Guard Accessibility service in the background. Reset the switch within the 1-minute grace window to resume protection."
+        }
         val subtitle = TextView(context).apply {
-            text = "Your phone stopped the Screen Guard Accessibility service in the background. Reset the switch to resume full screen protection."
+            text = subtitleText
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(Color.parseColor("#5B6B8C"))
             gravity = Gravity.CENTER
@@ -414,7 +665,7 @@ object AccessibilityDisconnectAlertManager {
         }
         card.addView(subtitle)
 
-        // 5. 3-Step Reset Card (styled like the scripture box in OverlayController)
+        // 5. 3-Step Reset Card
         val stepsBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -434,8 +685,16 @@ object AccessibilityDisconnectAlertManager {
             }
         }
 
+        val stepsBody = when (faultKind) {
+            AlertFaultKind.OVERLAY_DISABLED ->
+                "1. Tap \"Restore Display Over Apps\" below\n2. Find Screen Guard in the list\n3. Toggle \"Allow display over other apps\" ON (1-min grace)"
+            AlertFaultKind.ACCESSIBILITY_DISABLED ->
+                "1. Tap \"Reset Accessibility Now\" below (1-min grace)\n2. Open Downloaded Apps -> Screen Guard\n3. Toggle Screen Guard ON to resume protection"
+            else ->
+                "1. Tap \"Reset Accessibility Now\" below (1-min grace)\n2. Open Downloaded Apps -> Screen Guard\n3. Toggle Screen Guard OFF, then back ON"
+        }
         val stepsText = TextView(context).apply {
-            text = "1. Tap \"Reset Accessibility Now\" below\n2. Open Downloaded Apps -> Screen Guard\n3. Toggle Screen Guard OFF, then back ON"
+            text = stepsBody
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setTextColor(Color.parseColor("#0F1F4B"))
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -445,8 +704,13 @@ object AccessibilityDisconnectAlertManager {
         card.addView(stepsBox)
 
         // 6. Primary Gold Pill CTA Button
+        val ctaText = if (faultKind == AlertFaultKind.OVERLAY_DISABLED) {
+            "Restore Display Over Apps"
+        } else {
+            "Reset Accessibility Now"
+        }
         val resetBtn = TextView(context).apply {
-            text = "Reset Accessibility Now"
+            text = ctaText
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             setTextColor(Color.parseColor("#0A1D4E"))
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -463,35 +727,39 @@ object AccessibilityDisconnectAlertManager {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dpInt(context, 10f)
+                if (allowSnoozeButton) {
+                    bottomMargin = dpInt(context, 10f)
+                }
             }
             setOnClickListener { onResetClicked() }
         }
         card.addView(resetBtn)
 
-        // 7. Secondary Snooze Button
-        val snoozeBtn = TextView(context).apply {
-            text = "Remind Me in 5 Minutes"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setTextColor(Color.parseColor("#5B6B8C"))
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            gravity = Gravity.CENTER
-            isClickable = true
-            isFocusable = true
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(context, 999f)
-                setColor(Color.parseColor("#F4F7FC"))
-                setStroke(dpInt(context, 1f), Color.parseColor("#E2E8F4"))
+        // 7. Secondary Snooze Button (omitted completely when Protection Lock is active)
+        if (allowSnoozeButton) {
+            val snoozeBtn = TextView(context).apply {
+                text = "Remind Me in 5 Minutes"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(Color.parseColor("#5B6B8C"))
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(context, 999f)
+                    setColor(Color.parseColor("#F4F7FC"))
+                    setStroke(dpInt(context, 1f), Color.parseColor("#E2E8F4"))
+                }
+                setPadding(dpInt(context, 16f), dpInt(context, 12f), dpInt(context, 16f), dpInt(context, 12f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+                setOnClickListener { onSnoozeClicked() }
             }
-            setPadding(dpInt(context, 16f), dpInt(context, 12f), dpInt(context, 16f), dpInt(context, 12f))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener { onSnoozeClicked() }
+            card.addView(snoozeBtn)
         }
-        card.addView(snoozeBtn)
 
         val cardParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,

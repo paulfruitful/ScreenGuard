@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.paulfruitful.screenguard.accessibility.AccessibilityDisconnectAlertManager
+import com.paulfruitful.screenguard.accessibility.ProtectionHealthJobService
 import com.paulfruitful.screenguard.accountability.AccountabilityManager
 import com.paulfruitful.screenguard.dns.DnsFilterVpnService
 import com.paulfruitful.screenguard.storage.ActivityLogRecord
@@ -26,6 +27,8 @@ class AppLifecycleReceiver : BroadcastReceiver() {
             LocalStorage.init(context)
             AccountabilityManager.init(context)
             DnsFilterVpnService.startIfPreparedAndEnabled(context)
+            ProtectionHealthJobService.ensurePeriodicScheduled(context)
+            ProtectionHealthJobService.scheduleRecoveryCheck(context, delayMs = 6_000L)
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                 AccessibilityDisconnectAlertManager.checkAndAlertIfDisconnected(context)
             }, 6_000L)

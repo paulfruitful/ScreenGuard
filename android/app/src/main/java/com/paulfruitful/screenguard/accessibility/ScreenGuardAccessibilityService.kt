@@ -247,6 +247,8 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        PermissionTamperObserver.start(applicationContext)
+        ProtectionHealthJobService.ensurePeriodicScheduled(applicationContext)
         AccessibilityDisconnectAlertManager.onServiceReconnected(applicationContext)
         BufferReleaseTracker.onServiceConnected()
         ServiceHealthMonitor.onServiceConnected()
@@ -1007,6 +1009,8 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
+        // Schedule a system JobScheduler verification in case swiping Recents kills this process.
+        ProtectionHealthJobService.scheduleRecoveryCheck(applicationContext, delayMs = 2_500L)
         // Keep the AccessibilityService in foreground priority if the user swipes MainActivity
         // away from the Xiaomi/Android Recents screen (SwipeUpClean).
         MonitoringNotificationManager.promoteToForeground(
@@ -1066,9 +1070,22 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
     private fun startAdaptiveWatchdogLoop() {
         adaptiveWatchdogJob?.cancel()
         adaptiveWatchdogJob = serviceScope.launch {
+            var lastOverlayPollMs = 0L
             while (isActive && instance != null) {
                 delay(250L)
                 try {
+                    val nowWallMs = System.currentTimeMillis()
+                    if (nowWallMs - lastOverlayPollMs >= 1_500L) {
+                        lastOverlayPollMs = nowWallMs
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                            !Settings.canDrawOverlays(applicationContext)
+                        ) {
+                            AccessibilityDisconnectAlertManager.checkAndAlertIfDisconnected(
+                                context = applicationContext,
+                                forceImmediate = true
+                            )
+                        }
+                    }
                     if (!isScreenInteractive()) continue
                     val prefs = LocalStorage.getPreferences(applicationContext)
                     if (!prefs.protectionEnabled) continue
@@ -1534,9 +1551,15 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
             monitoringActive = false
         )
 
-        // Schedule a quick check after disconnect so if Android/OEM killed the service
-        // while protection was enabled, the urgent protective-shield reconnect alert fires.
+        // Immediately alert & schedule a process-death-resilient JobScheduler check so
+        // if the user toggled Accessibility off or Android/OEM killed the service while
+        // protection/lock was active, lockNow() + urgent shield/alarm fire reliably.
         val appCtx = applicationContext
+        ProtectionHealthJobService.scheduleRecoveryCheck(appCtx, delayMs = 1_500L)
+        AccessibilityDisconnectAlertManager.checkAndAlertIfDisconnected(
+            context = appCtx,
+            forceImmediate = true
+        )
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             AccessibilityDisconnectAlertManager.checkAndAlertIfDisconnected(
                 context = appCtx,

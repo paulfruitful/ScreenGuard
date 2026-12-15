@@ -2,6 +2,7 @@ package com.paulfruitful.screenguard.bridge
 
 import android.app.Activity
 import android.app.AppOpsManager
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -21,8 +22,13 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
+import androidx.core.app.NotificationManagerCompat
+import com.paulfruitful.screenguard.accessibility.AccessibilityDisconnectAlertManager
 import com.paulfruitful.screenguard.accessibility.EventDebouncer
 import com.paulfruitful.screenguard.accessibility.MonitoringNotificationManager
+import com.paulfruitful.screenguard.accessibility.PermissionSettingsGatePolicy
+import com.paulfruitful.screenguard.accessibility.PermissionTamperObserver
+import com.paulfruitful.screenguard.accessibility.ProtectionHealthJobService
 import com.paulfruitful.screenguard.accessibility.ScreenGuardAccessibilityService
 import com.paulfruitful.screenguard.accessibility.ServiceHealthMonitor
 import com.paulfruitful.screenguard.accountability.AccountabilityConfig
@@ -177,6 +183,25 @@ class ScreenGuardModule(
     @ReactMethod
     fun openAccessibilitySettings(promise: Promise) {
         try {
+            val appCtx = reactContext.applicationContext
+            val lockActive = AccountabilityManager.isLockActive(appCtx)
+            val lockForLife = AccountabilityManager.isLockForLifeActive(appCtx)
+            val a11yEnabled = ScreenGuardAccessibilityService.isAccessibilityServiceEnabledInSettings(appCtx)
+            val connected = ScreenGuardAccessibilityService.isServiceConnected()
+            if (!PermissionSettingsGatePolicy.canOpenAccessibilitySettings(lockActive, a11yEnabled, connected)) {
+                promise.reject(
+                    if (lockForLife) "ERR_LOCKED_FOR_LIFE" else "ERR_PROTECTION_LOCKED",
+                    if (lockForLife) {
+                        "Lock for Life is active. Accessibility settings shortcut is locked."
+                    } else {
+                        "Protection Lock is active. Unlock in the Protect tab before managing Accessibility access."
+                    }
+                )
+                return
+            }
+            if (!a11yEnabled || !connected) {
+                AccessibilityDisconnectAlertManager.beginResetGracePeriod(appCtx)
+            }
             val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -344,6 +369,25 @@ class ScreenGuardModule(
     @ReactMethod
     fun openOverlaySettings(promise: Promise) {
         try {
+            val appCtx = reactContext.applicationContext
+            val lockActive = AccountabilityManager.isLockActive(appCtx)
+            val lockForLife = AccountabilityManager.isLockForLifeActive(appCtx)
+            val overlayGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                Settings.canDrawOverlays(appCtx)
+            if (!PermissionSettingsGatePolicy.canOpenOverlaySettings(lockActive, overlayGranted)) {
+                promise.reject(
+                    if (lockForLife) "ERR_LOCKED_FOR_LIFE" else "ERR_PROTECTION_LOCKED",
+                    if (lockForLife) {
+                        "Lock for Life is active. Display Over Other Apps shortcut is locked."
+                    } else {
+                        "Protection Lock is active. Unlock in the Protect tab before managing Display Over Other Apps."
+                    }
+                )
+                return
+            }
+            if (!overlayGranted) {
+                AccessibilityDisconnectAlertManager.beginResetGracePeriod(appCtx)
+            }
             val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 Intent(
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -370,6 +414,61 @@ class ScreenGuardModule(
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("ERR_OPEN_OVERLAY_SETTINGS", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun openFullScreenIntentSettings(promise: Promise) {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                Intent(
+                    Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                    Uri.parse("package:${reactContext.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } else {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, reactContext.packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            reactContext.startActivity(intent)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            try {
+                val fallback = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, reactContext.packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                reactContext.startActivity(fallback)
+                promise.resolve(true)
+            } catch (err: Exception) {
+                promise.reject("ERR_OPEN_FSI_SETTINGS", err.message, err)
+            }
+        }
+    }
+
+    @ReactMethod
+    fun openNotificationSettings(promise: Promise) {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, reactContext.packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } else {
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${reactContext.packageName}")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            reactContext.startActivity(intent)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("ERR_OPEN_NOTIFICATION_SETTINGS", e.message, e)
         }
     }
 
@@ -456,6 +555,8 @@ class ScreenGuardModule(
                 lockForLife = obj.optBoolean("lockForLife", false)
             )
             val result = AccountabilityManager.enable(config, reactContext.applicationContext)
+            ProtectionHealthJobService.ensurePeriodicScheduled(reactContext.applicationContext)
+            PermissionTamperObserver.start(reactContext.applicationContext)
             EventBridge.emitAccountabilityStatus(result.status)
             promise.resolve(EventBridge.enableResultToWritableMap(result))
         } catch (e: Exception) {
@@ -653,6 +754,7 @@ class ScreenGuardModule(
                 return
             }
             val updated = LocalStorage.setProtectionEnabled(appCtx, enabled)
+            ProtectionHealthJobService.ensurePeriodicScheduled(appCtx)
             if (!enabled) {
                 CoolOffGateManager.consumeUnlockPass(appCtx)
                 ProtectionCoordinator.onProtectionPaused(appCtx)
@@ -1568,6 +1670,21 @@ class ScreenGuardModule(
             .isAccessibilityServiceEnabledInSettings(appCtx)
         val overlayPermissionGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
             Settings.canDrawOverlays(appCtx)
+        val postNotificationsGranted = try {
+            NotificationManagerCompat.from(appCtx).areNotificationsEnabled()
+        } catch (_: Exception) {
+            true
+        }
+        val canUseFullScreenIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.canUseFullScreenIntent() ?: true
+            } catch (_: Exception) {
+                true
+            }
+        } else {
+            true
+        }
         val batteryOptIgnored = isBatteryOptimizationEffectivelyIgnored(appCtx)
         val autostartEnabled = isAutostartEffectivelyEnabled(appCtx)
         val serviceConnected = ScreenGuardAccessibilityService.isServiceConnected()
@@ -1602,6 +1719,8 @@ class ScreenGuardModule(
         return Arguments.createMap().apply {
             putBoolean("accessibilityPermissionGranted", permissionGranted)
             putBoolean("overlayPermissionGranted", overlayPermissionGranted)
+            putBoolean("postNotificationsGranted", postNotificationsGranted)
+            putBoolean("canUseFullScreenIntent", canUseFullScreenIntent)
             putBoolean("batteryOptimizationIgnored", batteryOptIgnored)
             putBoolean("isOemAutostartRecommended", isOemAutostartDevice())
             putBoolean("autostartEnabled", autostartEnabled)

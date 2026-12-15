@@ -1,34 +1,31 @@
-# Screen Guard v1.6.8 — Release Notes
+# Screen Guard v1.6.9 — Release Notes
 
 **Browse Safe. Live Free.**  
-*Release Date: December 9, 2026 | Platform: Android 11–17 (32-bit & 64-bit ARM)*
+*Release Date: December 15, 2026 | Platform: Android 11–17 (32-bit & 64-bit ARM)*
 
 ---
 
 ## Overview
 
-Screen Guard v1.6.8 adds a **"Check Screen Safety"** button directly on the Protective Shield, introduces a **Proactive Shield Gate** that verifies screen safety before deciding whether to cast the shield, substantially reduces false positives across everyday apps/videos/chats, and removes high-risk manifest/dropper triggers behind Google Play Protect installation warnings.
+Screen Guard v1.6.9 hardens Accessibility & Display Over Other Apps disconnect detection so users are immediately alerted even when the DNS Filter VPN is off or Recents is cleared, and locks permission management shortcuts while Protection Lock is active—preserving full Google Play Protect compatibility.
 
 ---
 
-## What's New in v1.6.8
+## What's New in v1.6.9
 
-### Interactive "Check Screen Safety" Button on the Protective Shield
-- **One-Tap False-Positive Recheck:** Tap **Check Screen Safety** directly on the Protective Shield to immediately re-inspect the underlying screen (via live Accessibility/URL checks + Android 14+ per-window behind-shield capture without flashing the overlay).
-- **Smooth Auto-Clear + Memory:** If the recheck confirms safe content, the shield smoothly fades out and remembers the cleared frame hash briefly so it does not immediately re-cast on the same safe screen.
+### Reliable Disconnect & Tamper Alerts (No Silent Drops)
+- **Process-Death-Resilient Watchdog:** Added a system `JobScheduler` health monitor (`ProtectionHealthJobService`) alongside real-time `ContentObserver` and `AppOpsManager` watchers (`PermissionTamperObserver`) so Accessibility or Display Over Other Apps disconnects are detected promptly—even if the DNS Filter VPN is off or the app is swiped from Recents.
+- **Always Triggers After Setup:** Disconnect alerts now fire both when Android/OEM stops the Accessibility service in the background and when Accessibility or Display Over Other Apps is toggled off in Settings.
+- **Alarm-Priority Notification & Android 14+ Setup Support:** Upgraded the urgent alert channel with alarm audio/vibration and added setup checklist prompts for Notifications and Android 14+ Full-Screen Intent permissions.
 
-### Proactive Shield System & Major False-Positive Reductions
-- **Proactive Pre-Cast Safety Gate:** Evaluates every suspicious frame before casting the shield (`CAST_SHIELD`, `HOLD_AND_VERIFY`, or `SAFE_DO_NOT_CAST`), eliminating single-model MobileNetV2 hallucinations when Stage-2 OpenNSFW ResNet-50 confirms SFW.
-- **Skin-Tone-Fair Safe-Frame Heuristics:** Fast (`< 2 ms`) flat/dark-mode UI and cool non-human scene detection across the full Monk Skin Tone range so dark-mode chats, menus, black video transitions, and blue/green scenery never false-alarm.
-- **Expanded Everyday-Scene & Portrait Guards:** Expanded `efficientnet_lite0` safe classes (sports, tech, buildings, outerwear, instruments, vehicles) with summed top-3 scoring, lowered talking-head/multi-person face area thresholds (`>= 4.5%` single face or `>= 5%` multi-face), and added a **Text-Dense UI Veto** for news articles, comments, and chat threads.
-
-### Google Play Protect Compatibility Hardening
-- **Removed Sensitive Dropper & Stealth Signals:** Removed `REQUEST_INSTALL_PACKAGES` (updates now open the official GitHub Release in your browser), replaced `QUERY_ALL_PACKAGES` with narrow `<queries>` declarations, and removed `excludeFromRecents="true"` from `MainActivity`.
-- **Release Signing Support:** Added release-keystore signing configuration in `build.gradle` and GitHub Actions so release APKs can be signed with a dedicated developer release key instead of the debug keystore.
+### Protection Lock Hardening for Accessibility & Display Over Other Apps
+- **Instant Screen Lock on Locked Permission Tamper:** When Protection Lock and Device Admin are active, toggling Accessibility or Display Over Other Apps off immediately triggers `DevicePolicyManager.lockNow()` once per fault transition and records an accountability log entry.
+- **Un-Snoozable Alert + 1-Minute Reset Grace Period:** Removed the `"Remind Me in 5 Minutes"` snooze button when Protection Lock is active, leaving only `"Reset Accessibility Now"` (or `"Restore Display Over Apps"`) with a **1-minute grace window** to toggle the permission back on before the urgent shield and lock protections re-arm.
+- **In-App Settings Shortcut Lock:** Active Accessibility and Display Over Other Apps shortcuts in Settings are locked behind Protection Lock (requiring the 5-minute Cool-Off Room + PIN to manage healthy permissions, or permanently locked under Lock for Life) while still allowing quick repair if a permission is broken.
 
 ---
 
 ## Privacy Guarantee
 
-- **100% On-Device Processing:** All visual detection, proactive safety checks, behind-shield rechecks, and local DNS routing stay strictly on your device.
+- **100% On-Device Processing:** All detection, tamper monitoring, and accountability enforcement stay strictly on your device.
 - **Zero External Uploads:** No screenshots, audio, browsing history, or secrets are ever uploaded.

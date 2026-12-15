@@ -223,7 +223,11 @@ export function UninstallProtectionScreen({
           />
           <GuardItem
             active={isAdminActive}
-            label="Android Device Admin blocks quick uninstall"
+            label="Android Device Admin blocks quick uninstall & locks screen on permission tamper"
+          />
+          <GuardItem
+            active={isLocked}
+            label="Accessibility & Display Over Apps shortcuts locked (1-min reset grace when alerted)"
           />
 
           {!isLocked ? (

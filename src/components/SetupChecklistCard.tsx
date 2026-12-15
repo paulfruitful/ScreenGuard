@@ -30,6 +30,8 @@ export function SetupChecklistCard({
   const accessibilityDone =
     status.accessibilityPermissionGranted && status.serviceConnected;
   const overlayDone = Boolean(status.overlayPermissionGranted);
+  const notificationsDone = status.postNotificationsGranted !== false;
+  const fullScreenAlertDone = status.canUseFullScreenIntent !== false;
   const batteryDone = status.batteryOptimizationIgnored === true;
   const showAutostart = Boolean(status.isOemAutostartRecommended);
   const autostartDone = Boolean(status.autostartEnabled) || autostartTapped;
@@ -76,6 +78,38 @@ export function SetupChecklistCard({
       },
     },
   ];
+
+  if (!notificationsDone) {
+    steps.push({
+      key: 'notifications',
+      title: 'Urgent Protection Notifications',
+      subtitle:
+        'Ensures Screen Guard can sound an urgent alert if Accessibility is disconnected.',
+      done: false,
+      actionLabel: 'Allow',
+      onPress: () => {
+        ScreenGuardNative.openNotificationSettings()
+          .then(() => setTimeout(onRefresh, 800))
+          .catch(() => {});
+      },
+    });
+  }
+
+  if (status.androidSdkInt >= 34 && !fullScreenAlertDone) {
+    steps.push({
+      key: 'fsi',
+      title: 'Full-Screen Reconnect Alerts (Android 14+)',
+      subtitle:
+        'Lets urgent disconnect alerts wake and interrupt immediately when protection stops.',
+      done: false,
+      actionLabel: 'Allow',
+      onPress: () => {
+        ScreenGuardNative.openFullScreenIntentSettings()
+          .then(() => setTimeout(onRefresh, 800))
+          .catch(() => {});
+      },
+    });
+  }
 
   if (showAutostart) {
     steps.push({

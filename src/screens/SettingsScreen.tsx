@@ -25,6 +25,8 @@ interface SettingsScreenProps {
   protectionLocked: boolean;
   lockForLife?: boolean;
   coolOffGateUnlocked?: boolean;
+  accessibilityHealthy?: boolean;
+  overlayGranted?: boolean;
   appUpdate: AppUpdateInfo | null;
   isCheckingUpdate: boolean;
   isDownloadingUpdate: boolean;
@@ -47,6 +49,8 @@ export function SettingsScreen({
   protectionLocked,
   lockForLife = false,
   coolOffGateUnlocked = false,
+  accessibilityHealthy = true,
+  overlayGranted = true,
   appUpdate,
   isCheckingUpdate,
   isDownloadingUpdate,
@@ -583,20 +587,62 @@ export function SettingsScreen({
           </Text>
 
           <Pressable
-            onPress={onOpenAccessibilitySettings}
-            style={styles.outlineBtn}>
+            onPress={() => {
+              if ((protectionLocked || lockForLife) && accessibilityHealthy) {
+                onNavigateToProtection();
+                return;
+              }
+              onOpenAccessibilitySettings();
+            }}
+            style={[
+              styles.outlineBtn,
+              (protectionLocked || lockForLife) &&
+                accessibilityHealthy && {opacity: 0.65},
+            ]}>
             <Text style={styles.outlineBtnText}>
-              Manage Accessibility Access
+              {!accessibilityHealthy
+                ? 'Fix Accessibility Access'
+                : lockForLife
+                ? 'Accessibility Access (Locked for Life)'
+                : protectionLocked
+                ? 'Accessibility Access (Locked)'
+                : 'Manage Accessibility Access'}
             </Text>
           </Pressable>
 
           <Pressable
-            onPress={onOpenOverlaySettings}
-            style={[styles.outlineBtn, {marginTop: spacing.sm}]}>
+            onPress={() => {
+              if ((protectionLocked || lockForLife) && overlayGranted) {
+                onNavigateToProtection();
+                return;
+              }
+              onOpenOverlaySettings();
+            }}
+            style={[
+              styles.outlineBtn,
+              {marginTop: spacing.sm},
+              (protectionLocked || lockForLife) &&
+                overlayGranted && {opacity: 0.65},
+            ]}>
             <Text style={styles.outlineBtnText}>
-              Manage Display Over Other Apps
+              {!overlayGranted
+                ? 'Restore Display Over Other Apps'
+                : lockForLife
+                ? 'Display Over Other Apps (Locked for Life)'
+                : protectionLocked
+                ? 'Display Over Other Apps (Locked)'
+                : 'Manage Display Over Other Apps'}
             </Text>
           </Pressable>
+
+          {(protectionLocked || lockForLife) &&
+          (accessibilityHealthy || overlayGranted) ? (
+            <Text style={[styles.rowSubtitle, {marginTop: spacing.xs}]}>
+              {lockForLife
+                ? 'Permission shortcuts are permanently locked under Lock for Life.'
+                : 'Unlock Protection in the Protect tab (5-minute Cool Room + PIN) before managing active permissions.'}
+            </Text>
+          ) : null}
 
           <Pressable
             onPress={() => {

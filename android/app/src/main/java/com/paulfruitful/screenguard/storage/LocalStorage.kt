@@ -77,6 +77,9 @@ object LocalStorage {
     private const val KEY_COMPATIBILITY_RECORDS = "compatibility_records_v1"
     private const val KEY_EVALUATION_REPORT = "evaluation_report_v1"
     private const val KEY_PROTECTION_STATS = "protection_stats_v1"
+    private const val KEY_HAS_COMPLETED_SETUP = "has_completed_protection_setup_v1"
+    private const val KEY_TAMPER_LOCK_TRIGGERED = "tamper_lock_triggered_v1"
+    private const val KEY_ALERT_GRACE_UNTIL_MS = "alert_grace_until_ms_v1"
     private const val MAX_LOG_ENTRIES = 180
 
     private val lock = Any()
@@ -792,6 +795,57 @@ object LocalStorage {
                 return null
             }
             return sp.getString(KEY_EVALUATION_REPORT, null)
+        }
+    }
+
+    fun hasCompletedProtectionSetup(context: Context? = null): Boolean {
+        return try {
+            requirePrefs(context).getBoolean(KEY_HAS_COMPLETED_SETUP, false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun markProtectionSetupCompleted(context: Context? = null) {
+        try {
+            val sp = requirePrefs(context)
+            if (!sp.getBoolean(KEY_HAS_COMPLETED_SETUP, false)) {
+                sp.edit().putBoolean(KEY_HAS_COMPLETED_SETUP, true).commit()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun isTamperLockTriggered(context: Context? = null): Boolean {
+        return try {
+            requirePrefs(context).getBoolean(KEY_TAMPER_LOCK_TRIGGERED, false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun setTamperLockTriggered(context: Context? = null, triggered: Boolean) {
+        try {
+            val sp = requirePrefs(context)
+            if (sp.getBoolean(KEY_TAMPER_LOCK_TRIGGERED, false) != triggered) {
+                sp.edit().putBoolean(KEY_TAMPER_LOCK_TRIGGERED, triggered).commit()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun getAlertGraceUntilMs(context: Context? = null): Long {
+        return try {
+            requirePrefs(context).getLong(KEY_ALERT_GRACE_UNTIL_MS, 0L)
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    fun setAlertGraceUntilMs(context: Context? = null, untilMs: Long) {
+        try {
+            requirePrefs(context).edit().putLong(KEY_ALERT_GRACE_UNTIL_MS, untilMs).commit()
+        } catch (_: Exception) {
         }
     }
 }

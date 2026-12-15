@@ -251,6 +251,10 @@ export function MainNavigator() {
               protectionLocked={accountability.active}
               lockForLife={Boolean(accountability.lockForLife)}
               coolOffGateUnlocked={Boolean(accountability.coolOffGateUnlocked)}
+              accessibilityHealthy={
+                status.accessibilityPermissionGranted && status.serviceConnected
+              }
+              overlayGranted={Boolean(status.overlayPermissionGranted)}
               appUpdate={appUpdate}
               isCheckingUpdate={isCheckingUpdate}
               isDownloadingUpdate={isDownloadingUpdate}

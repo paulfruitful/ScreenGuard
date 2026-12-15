@@ -411,6 +411,8 @@ export interface BufferDiagnostics {
 export interface MonitoringStatus {
   accessibilityPermissionGranted: boolean;
   overlayPermissionGranted: boolean;
+  postNotificationsGranted?: boolean;
+  canUseFullScreenIntent?: boolean;
   batteryOptimizationIgnored?: boolean;
   isOemAutostartRecommended?: boolean;
   autostartEnabled?: boolean;
