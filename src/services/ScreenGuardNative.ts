@@ -40,6 +40,7 @@ interface ScreenGuardNativeModuleSpec {
   openOverlaySettings(): Promise<boolean>;
   openFullScreenIntentSettings(): Promise<boolean>;
   openNotificationSettings(): Promise<boolean>;
+  openUsageAccessSettings(): Promise<boolean>;
   getProtectionSummary(): Promise<ProtectionActivitySummary>;
   dismissActiveOverlay(): Promise<ProtectionActivitySummary>;
   triggerOverlayTest(
@@ -462,6 +463,11 @@ export const ScreenGuardNative = {
   async openNotificationSettings(): Promise<boolean> {
     const mod = ensureNativeModule();
     return mod.openNotificationSettings();
+  },
+
+  async openUsageAccessSettings(): Promise<boolean> {
+    const mod = ensureNativeModule();
+    return mod.openUsageAccessSettings();
   },
 
   async getProtectionSummary(): Promise<ProtectionActivitySummary> {

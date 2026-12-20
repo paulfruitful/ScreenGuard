@@ -320,4 +320,41 @@ object ActiveWindowResolver {
             packageName
         }
     }
+
+    fun hasPictureInPictureWindow(service: AccessibilityService): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return try {
+            service.windows?.any { win ->
+                win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    win.isInPictureInPictureMode
+            } == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getPictureInPicturePackageNames(service: AccessibilityService): Set<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return emptySet()
+        return try {
+            val result = LinkedHashSet<String>()
+            val windows = service.windows ?: return emptySet()
+            for (win in windows) {
+                if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    win.isInPictureInPictureMode
+                ) {
+                    val pkg = try {
+                        win.root?.packageName?.toString()?.trim()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (!pkg.isNullOrEmpty()) {
+                        result.add(pkg)
+                    }
+                }
+            }
+            result
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
 }

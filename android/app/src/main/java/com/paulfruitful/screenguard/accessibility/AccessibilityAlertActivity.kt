@@ -77,12 +77,14 @@ class AccessibilityAlertActivity : Activity() {
         }
 
         val lockActive = AccountabilityManager.isLockActive(applicationContext)
+        val usageAccessGranted = ForegroundSettingsDetector.hasUsageStatsPermission(applicationContext)
         AccessibilityDisconnectAlertManager.activeAlertActivity = this
 
         val shieldView = AccessibilityDisconnectAlertManager.buildShieldAlertView(
             context = this,
             faultKind = faultKind,
-            allowSnoozeButton = !lockActive,
+            allowSnoozeButton = !lockActive && !usageAccessGranted,
+            usageAccessGranted = usageAccessGranted,
             onResetClicked = {
                 AccessibilityDisconnectAlertManager.openRepairSettings(this, faultKind)
                 finish()

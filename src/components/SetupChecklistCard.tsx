@@ -30,6 +30,7 @@ export function SetupChecklistCard({
   const accessibilityDone =
     status.accessibilityPermissionGranted && status.serviceConnected;
   const overlayDone = Boolean(status.overlayPermissionGranted);
+  const usageAccessDone = Boolean(status.usageStatsPermissionGranted);
   const notificationsDone = status.postNotificationsGranted !== false;
   const fullScreenAlertDone = status.canUseFullScreenIntent !== false;
   const batteryDone = status.batteryOptimizationIgnored === true;
@@ -55,11 +56,24 @@ export function SetupChecklistCard({
       key: 'overlay',
       title: 'Urgent Shield Alerts (Display Over Apps)',
       subtitle:
-        'Allows the full-screen reconnect shield to alert you if Android stops the service.',
+        'Allows the full-screen reconnect shield to block every app if Accessibility stops.',
       done: overlayDone,
       actionLabel: 'Allow',
       onPress: () => {
         ScreenGuardNative.openOverlaySettings()
+          .then(() => setTimeout(onRefresh, 800))
+          .catch(() => {});
+      },
+    },
+    {
+      key: 'usage',
+      title: 'Settings-Only Exception (Usage Access)',
+      subtitle:
+        'Keeps the reconnect shield hidden ONLY in Settings and active across all other apps.',
+      done: usageAccessDone,
+      actionLabel: 'Allow',
+      onPress: () => {
+        ScreenGuardNative.openUsageAccessSettings()
           .then(() => setTimeout(onRefresh, 800))
           .catch(() => {});
       },

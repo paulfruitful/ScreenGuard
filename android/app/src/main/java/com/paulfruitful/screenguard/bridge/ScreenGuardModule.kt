@@ -25,6 +25,7 @@ import com.facebook.react.bridge.WritableMap
 import androidx.core.app.NotificationManagerCompat
 import com.paulfruitful.screenguard.accessibility.AccessibilityDisconnectAlertManager
 import com.paulfruitful.screenguard.accessibility.EventDebouncer
+import com.paulfruitful.screenguard.accessibility.ForegroundSettingsDetector
 import com.paulfruitful.screenguard.accessibility.MonitoringNotificationManager
 import com.paulfruitful.screenguard.accessibility.PermissionSettingsGatePolicy
 import com.paulfruitful.screenguard.accessibility.PermissionTamperObserver
@@ -446,6 +447,29 @@ class ScreenGuardModule(
             } catch (err: Exception) {
                 promise.reject("ERR_OPEN_FSI_SETTINGS", err.message, err)
             }
+        }
+    }
+
+    @ReactMethod
+    fun openUsageAccessSettings(promise: Promise) {
+        try {
+            val intent = Intent(
+                Settings.ACTION_USAGE_ACCESS_SETTINGS,
+                Uri.parse("package:${reactContext.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                reactContext.startActivity(intent)
+            } catch (_: Exception) {
+                val fallback = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                reactContext.startActivity(fallback)
+            }
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("ERR_OPEN_USAGE_ACCESS", e.message, e)
         }
     }
 
@@ -1685,6 +1709,7 @@ class ScreenGuardModule(
         } else {
             true
         }
+        val usageStatsPermissionGranted = ForegroundSettingsDetector.hasUsageStatsPermission(appCtx)
         val batteryOptIgnored = isBatteryOptimizationEffectivelyIgnored(appCtx)
         val autostartEnabled = isAutostartEffectivelyEnabled(appCtx)
         val serviceConnected = ScreenGuardAccessibilityService.isServiceConnected()
@@ -1721,6 +1746,7 @@ class ScreenGuardModule(
             putBoolean("overlayPermissionGranted", overlayPermissionGranted)
             putBoolean("postNotificationsGranted", postNotificationsGranted)
             putBoolean("canUseFullScreenIntent", canUseFullScreenIntent)
+            putBoolean("usageStatsPermissionGranted", usageStatsPermissionGranted)
             putBoolean("batteryOptimizationIgnored", batteryOptIgnored)
             putBoolean("isOemAutostartRecommended", isOemAutostartDevice())
             putBoolean("autostartEnabled", autostartEnabled)

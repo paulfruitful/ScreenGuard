@@ -385,6 +385,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         if (isAppChanged) {
             currentForegroundPackage = newPkg
             currentForegroundAppLabel = fastResolved.appLabel
+            PipAndMediaBlocker.recordRecentApp(newPkg)
             DetectionEngine.onForegroundPackageChanged(newPkg)
             ProtectionCoordinator.onForegroundAppChanged(
                 context = applicationContext,
@@ -619,7 +620,14 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
             )
         }
 
-        if (!bypassSelfExclusion && currentForegroundPackage == SELF_PACKAGE) {
+        val hasPipWindow = ActiveWindowResolver.hasPictureInPictureWindow(this)
+        if (hasPipWindow) {
+            for (pipPkg in ActiveWindowResolver.getPictureInPicturePackageNames(this)) {
+                PipAndMediaBlocker.recordRecentApp(pipPkg)
+            }
+        }
+
+        if (!bypassSelfExclusion && !hasPipWindow && currentForegroundPackage == SELF_PACKAGE) {
             return ProcessedScreenshotOutcome(
                 succeeded = false,
                 originalWidth = 0,
@@ -700,7 +708,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
             service = this,
             windowId = currentWindowId,
             packageName = currentForegroundPackage,
-            preferWindowCapture = prefs.preferWindowCapture,
+            preferWindowCapture = if (hasPipWindow) false else prefs.preferWindowCapture,
             holdInMemoryPreview = holdInMemoryPreview,
             bypassCooldownForDiagnostic = bypassSelfExclusion
         )
@@ -1098,10 +1106,14 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
 
                     // Only use slow Binder IPC window resolution when we don't know the foreground app
                     // or when the protective overlay is visible (and covers the screen).
-                    if (currentForegroundPackage.isBlank() ||
-                        currentForegroundPackage == "None" ||
-                        currentWindowId < 0 ||
-                        ProtectionCoordinator.isOverlayVisible()
+                    val hasPipWindow = ActiveWindowResolver.hasPictureInPictureWindow(
+                        this@ScreenGuardAccessibilityService
+                    )
+                    if (!hasPipWindow &&
+                        (currentForegroundPackage.isBlank() ||
+                            currentForegroundPackage == "None" ||
+                            currentWindowId < 0 ||
+                            ProtectionCoordinator.isOverlayVisible())
                     ) {
                         val resolved = ActiveWindowResolver.resolve(
                             service = this@ScreenGuardAccessibilityService,
@@ -1117,6 +1129,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                             currentForegroundPackage = pkg
                             currentForegroundAppLabel = resolved.appLabel
                             currentWindowId = resolved.windowId
+                            PipAndMediaBlocker.recordRecentApp(pkg)
                             DetectionEngine.onForegroundPackageChanged(pkg)
                             ProtectionCoordinator.onForegroundAppChanged(
                                 context = applicationContext,
@@ -1127,7 +1140,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                         } else if (resolved.windowId >= 0) {
                             currentWindowId = resolved.windowId
                         }
-                    } else {
+                    } else if (!hasPipWindow) {
                         val pkg = currentForegroundPackage
                         if (pkg == SELF_PACKAGE || isPackageExcluded(prefs, pkg)) continue
                     }
@@ -1551,10 +1564,10 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
             monitoringActive = false
         )
 
-        // Immediately alert & schedule a process-death-resilient JobScheduler check so
-        // if the user toggled Accessibility off or Android/OEM killed the service while
-        // protection/lock was active, lockNow() + urgent shield/alarm fire reliably.
+        // Immediately alert, block PiP/media, start the recovery foreground monitor,
+        // and schedule a process-death-resilient JobScheduler check.
         val appCtx = applicationContext
+        PipAndMediaBlocker.recordRecentApp(currentForegroundPackage)
         ProtectionHealthJobService.scheduleRecoveryCheck(appCtx, delayMs = 1_500L)
         AccessibilityDisconnectAlertManager.checkAndAlertIfDisconnected(
             context = appCtx,

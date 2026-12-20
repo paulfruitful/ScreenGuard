@@ -413,6 +413,7 @@ export interface MonitoringStatus {
   overlayPermissionGranted: boolean;
   postNotificationsGranted?: boolean;
   canUseFullScreenIntent?: boolean;
+  usageStatsPermissionGranted?: boolean;
   batteryOptimizationIgnored?: boolean;
   isOemAutostartRecommended?: boolean;
   autostartEnabled?: boolean;

@@ -11,6 +11,7 @@ import android.os.Looper
 import android.provider.Browser
 import com.paulfruitful.screenguard.MainActivity
 import com.paulfruitful.screenguard.accessibility.ActiveWindowResolver
+import com.paulfruitful.screenguard.accessibility.PipAndMediaBlocker
 import com.paulfruitful.screenguard.accessibility.ScreenGuardAccessibilityService
 import com.paulfruitful.screenguard.accountability.AccountabilityManager
 import com.paulfruitful.screenguard.bridge.EventBridge
@@ -712,7 +713,11 @@ object ProtectionCoordinator {
      * 4. killBackgroundProcesses (380ms & 700ms): Terminates the background process cleanly.
      */
     private fun closeAndShutdownUnderlyingApp(ctx: Context, targetPkg: String) {
-        if (targetPkg.isBlank() || targetPkg == "None" || targetPkg == SELF_PACKAGE) return
+        PipAndMediaBlocker.pauseActiveMediaAndPip(ctx)
+        if (targetPkg.isBlank() || targetPkg == "None" || targetPkg == SELF_PACKAGE) {
+            PipAndMediaBlocker.killCandidatePipPackages(ctx)
+            return
+        }
         val service = ScreenGuardAccessibilityService.getActiveInstance()
         if (service != null) {
             try {
@@ -739,6 +744,7 @@ object ProtectionCoordinator {
             try {
                 val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                 am?.killBackgroundProcesses(targetPkg)
+                PipAndMediaBlocker.killCandidatePipPackages(ctx)
             } catch (_: Exception) {
             }
         }

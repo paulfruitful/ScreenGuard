@@ -230,4 +230,64 @@ class AccessibilityAlertPolicyTest {
             )
         )
     }
+
+    @Test
+    fun withUsageAccess_hidesOverlayOnlyInSettingsAndCastsAcrossEveryOtherApp() {
+        val graceUntil = 100_000L + AccessibilityAlertPolicy.LOCKED_RESET_GRACE_PERIOD_MS
+
+        // Inside Android Settings -> overlay hidden, PiP/media still blocked
+        val inSettings = AccessibilityAlertPolicy.evaluate(
+            baseInput(
+                lockActive = true,
+                accessibilityEnabledInSettings = false,
+                serviceConnected = false,
+                overlayGranted = true,
+                nowMs = 110_000L,
+                graceUntilMs = graceUntil
+            ).copy(
+                usageAccessGranted = true,
+                inAllowedSettingsOrSelfScreen = true
+            )
+        )
+        assertFalse(inSettings.shouldShowOverlay)
+        assertTrue(inSettings.shouldHideOverlayNow)
+        assertTrue(inSettings.shouldBlockPipAndMedia)
+
+        // Switched to Chrome/browser even 5s after tapping Reset -> overlay casts immediately!
+        val inBrowser = AccessibilityAlertPolicy.evaluate(
+            baseInput(
+                lockActive = true,
+                accessibilityEnabledInSettings = false,
+                serviceConnected = false,
+                overlayGranted = true,
+                nowMs = 105_000L,
+                graceUntilMs = graceUntil
+            ).copy(
+                usageAccessGranted = true,
+                inAllowedSettingsOrSelfScreen = false,
+                pendingSettingsLaunchUntilMs = 102_500L
+            )
+        )
+        assertTrue(inBrowser.shouldShowOverlay)
+        assertFalse(inBrowser.shouldHideOverlayNow)
+        assertTrue(inBrowser.shouldBlockPipAndMedia)
+        assertFalse(inBrowser.allowSnoozeButton)
+    }
+
+    @Test
+    fun foregroundSettingsDetectorAllowsOnlySettingsAndSelf() {
+        assertTrue(ForegroundSettingsDetector.isAllowedDuringReconnect("com.android.settings"))
+        assertTrue(ForegroundSettingsDetector.isAllowedDuringReconnect("com.miui.securitycenter"))
+        assertTrue(ForegroundSettingsDetector.isAllowedDuringReconnect("com.paulfruitful.screenguard"))
+        assertTrue(
+            ForegroundSettingsDetector.isAllowedDuringReconnect(
+                "com.vendor.oem.settings",
+                dynamicSettingsPackages = setOf("com.vendor.oem.settings")
+            )
+        )
+        assertFalse(ForegroundSettingsDetector.isAllowedDuringReconnect("com.android.chrome"))
+        assertFalse(ForegroundSettingsDetector.isAllowedDuringReconnect("com.twitter.android"))
+        assertFalse(ForegroundSettingsDetector.isAllowedDuringReconnect("com.miui.home"))
+        assertFalse(ForegroundSettingsDetector.isAllowedDuringReconnect(null))
+    }
 }
