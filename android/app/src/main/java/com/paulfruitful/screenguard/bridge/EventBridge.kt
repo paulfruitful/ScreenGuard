@@ -208,6 +208,8 @@ object EventBridge {
             status.whitelistedDomains.forEach { whitelisted.pushString(it) }
             putBoolean("active", status.active)
             putBoolean("prepared", status.prepared)
+            putBoolean("alwaysOnEnabled", status.alwaysOnEnabled)
+            putBoolean("lockdownEnabled", status.lockdownEnabled)
             putString("profile", status.profile)
             putString("profileLabel", status.profileLabel)
             putString("upstream", status.upstream)

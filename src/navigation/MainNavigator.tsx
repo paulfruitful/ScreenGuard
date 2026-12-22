@@ -19,6 +19,7 @@ import {
   SettingsGearIcon,
   ShieldCheckIcon,
 } from '../components/AppIcons';
+import {ScreenGuardNative} from '../services/ScreenGuardNative';
 import {useScreenGuard} from '../hooks/useScreenGuard';
 import {ActivityScreen} from '../screens/ActivityScreen';
 import {DashboardScreen} from '../screens/DashboardScreen';
@@ -236,6 +237,7 @@ export function MainNavigator() {
           {!showExcludedApps && !showDnsFilter && activeTab === 'PROTECT' && (
             <UninstallProtectionScreen
               status={accountability}
+              dnsFilterStatus={dnsFilterStatus}
               onEnable={enableAccountability}
               onConfirmDeactivation={confirmAccountabilityDeactivation}
               onOpenCoolOffGate={() =>
@@ -247,6 +249,7 @@ export function MainNavigator() {
               onApplyDeviceOwnerProtection={applyDeviceOwnerProtection}
               onClearDeviceOwnerProtection={clearDeviceOwnerProtection}
               onRemoveDeviceOwner={removeDeviceOwner}
+              onOpenVpnSettings={() => ScreenGuardNative.openVpnSettings()}
               onRefresh={refreshAll}
             />
           )}

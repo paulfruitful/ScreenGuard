@@ -148,12 +148,20 @@ class DnsFilterVpnService : VpnService() {
         } else {
             startForeground(NOTIFICATION_ID, buildNotification())
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                DnsFilterState.alwaysOnEnabled = isAlwaysOn
+                DnsFilterState.lockdownEnabled = isLockdownEnabled
+            } catch (_: Exception) {
+            }
+        }
         // serviceRunning is set only after builder.establish() succeeds.
         if (running.compareAndSet(false, true)) {
             PermissionTamperObserver.start(applicationContext)
             startFilter()
             startAccessibilityWatchdog()
         } else {
+            EventBridge.emitDnsFilterStatus(DnsFilterState.status(this))
             AccessibilityDisconnectAlertManager.checkAndAlertIfDisconnected(applicationContext)
         }
         return START_STICKY

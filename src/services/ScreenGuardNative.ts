@@ -41,6 +41,7 @@ interface ScreenGuardNativeModuleSpec {
   openFullScreenIntentSettings(): Promise<boolean>;
   openNotificationSettings(): Promise<boolean>;
   openUsageAccessSettings(): Promise<boolean>;
+  openVpnSettings(): Promise<boolean>;
   getProtectionSummary(): Promise<ProtectionActivitySummary>;
   dismissActiveOverlay(): Promise<ProtectionActivitySummary>;
   triggerOverlayTest(
@@ -281,6 +282,8 @@ export const DEFAULT_ACCOUNTABILITY_STATUS: AccountabilityStatus = {
 export const DEFAULT_DNS_FILTER_STATUS: DnsFilterStatus = {
   active: false,
   prepared: false,
+  alwaysOnEnabled: false,
+  lockdownEnabled: false,
   profile: 'CLOUDFLARE_FAMILY',
   profileLabel: 'Cloudflare Family (1.1.1.3 / 1.0.0.3)',
   upstream: '1.1.1.3',
@@ -475,6 +478,11 @@ export const ScreenGuardNative = {
   async openUsageAccessSettings(): Promise<boolean> {
     const mod = ensureNativeModule();
     return mod.openUsageAccessSettings();
+  },
+
+  async openVpnSettings(): Promise<boolean> {
+    const mod = ensureNativeModule();
+    return mod.openVpnSettings();
   },
 
   async getProtectionSummary(): Promise<ProtectionActivitySummary> {

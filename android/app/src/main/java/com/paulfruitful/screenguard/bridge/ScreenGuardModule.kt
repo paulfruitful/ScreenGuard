@@ -213,6 +213,26 @@ class ScreenGuardModule(
         }
     }
 
+    @ReactMethod
+    fun openVpnSettings(promise: Promise) {
+        try {
+            val intent = Intent(Settings.ACTION_VPN_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                reactContext.startActivity(intent)
+            } catch (_: Exception) {
+                val fallback = Intent(Settings.ACTION_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                reactContext.startActivity(fallback)
+            }
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("ERR_OPEN_VPN_SETTINGS", e.message, e)
+        }
+    }
+
     private fun isBatteryOptimizationEffectivelyIgnored(appCtx: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager

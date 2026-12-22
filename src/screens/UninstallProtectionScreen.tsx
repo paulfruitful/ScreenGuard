@@ -12,11 +12,13 @@ import {colors, radius, spacing} from '../theme/theme';
 import {
   AccountabilityConfig,
   AccountabilityStatus,
+  DnsFilterStatus,
   EnableAccountabilityResult,
 } from '../types/screenguard';
 
 interface Props {
   status: AccountabilityStatus;
+  dnsFilterStatus?: DnsFilterStatus;
   onEnable: (
     config: AccountabilityConfig,
   ) => Promise<EnableAccountabilityResult | null>;
@@ -30,6 +32,7 @@ interface Props {
   onApplyDeviceOwnerProtection: () => Promise<AccountabilityStatus | null>;
   onClearDeviceOwnerProtection: () => Promise<AccountabilityStatus | null>;
   onRemoveDeviceOwner: () => Promise<AccountabilityStatus | null>;
+  onOpenVpnSettings?: () => Promise<boolean>;
   onRefresh: () => void;
 }
 
@@ -50,6 +53,7 @@ function GuardItem({active, label}: {active: boolean; label: string}) {
 
 export function UninstallProtectionScreen({
   status,
+  dnsFilterStatus,
   onEnable,
   onConfirmDeactivation,
   onOpenCoolOffGate,
@@ -59,6 +63,7 @@ export function UninstallProtectionScreen({
   onApplyDeviceOwnerProtection,
   onClearDeviceOwnerProtection,
   onRemoveDeviceOwner,
+  onOpenVpnSettings,
   onRefresh,
 }: Props) {
   const [lockMode, setLockMode] = useState<'PIN' | 'LIFE'>('PIN');
@@ -78,6 +83,8 @@ export function UninstallProtectionScreen({
   const isForceStopBlocked = Boolean(status.forceStopBlocked);
   const isUninstallBlocked = Boolean(status.managedUninstallPolicyActive);
   const isSafeBootBlocked = Boolean(status.safeBootBlocked);
+  const isAlwaysOnVpn = Boolean(dnsFilterStatus?.alwaysOnEnabled);
+  const isVpnLockdown = Boolean(dnsFilterStatus?.lockdownEnabled);
   const adbCmd =
     status.adbProvisionCommand ||
     'adb shell dpm set-device-owner com.paulfruitful.screenguard/.admin.ScreenGuardDeviceAdminReceiver';
@@ -527,6 +534,65 @@ export function UninstallProtectionScreen({
               Admin.
             </Text>
           )}
+        </View>
+
+        {/* Settings Force-Stop Guard & Always-On VPN (Works without ADB) */}
+        <View style={styles.card}>
+          <View style={styles.statusHeader}>
+            <Text style={styles.cardTitle}>Force-Stop & VPN Guard</Text>
+            <View
+              style={[
+                styles.statusBadge,
+                isLocked ? styles.badgeLocked : styles.badgeUnlocked,
+              ]}>
+              <Text
+                style={[
+                  styles.statusBadgeText,
+                  isLocked ? styles.badgeTextLocked : styles.badgeTextUnlocked,
+                ]}>
+                {isLocked ? 'GUARDING' : 'LOCK OFF'}
+              </Text>
+            </View>
+          </View>
+
+          <GuardItem
+            active={isLocked}
+            label="Settings Force-Stop Guard: redirects out of Screen Guard App Info, Force Stop & Uninstall with a clear explanation card"
+          />
+          <GuardItem
+            active={isAlwaysOnVpn}
+            label="Always-on VPN: Android automatically keeps DNS Filter alive & restarts it on boot"
+          />
+
+          <Text style={styles.bodyText}>
+            {isLocked
+              ? 'While Protection Lock is ON, opening App Info → Screen Guard (Force Stop / Clear Data / Uninstall) or turning off Accessibility will redirect you away and explain why so you are never caught off guard. Unlock Protection Lock above first if you genuinely want to change Settings.'
+              : 'Enable Protection Lock above to automatically guard Screen Guard’s App Info (Force Stop / Clear Data / Uninstall) and Accessibility settings.'}
+          </Text>
+
+          {isVpnLockdown ? (
+            <Text style={styles.errorText}>
+              Note: "Block connections without VPN" is currently ON. Because Screen Guard uses a DNS-only local VPN, turn "Block connections without VPN" OFF in Android VPN Settings if websites stop loading.
+            </Text>
+          ) : null}
+
+          {onOpenVpnSettings ? (
+            <View style={{marginTop: spacing.xs}}>
+              <Pressable
+                disabled={busy}
+                onPress={() => void runAction(() => onOpenVpnSettings())}
+                style={[styles.secondaryButton, busy && styles.disabled]}>
+                <Text style={styles.secondaryButtonText}>
+                  {isAlwaysOnVpn
+                    ? 'Manage Always-On VPN Settings'
+                    : 'Open Android VPN Settings (Enable Always-On VPN)'}
+                </Text>
+              </Pressable>
+              <Text style={[styles.adbGuideStep, {marginTop: 6}]}>
+                In Android VPN Settings, tap the gear icon next to Screen Guard DNS Filter and turn ON "Always-on VPN" (leave "Block connections without VPN" OFF so normal browsing stays fast).
+              </Text>
+            </View>
+          ) : null}
         </View>
 
         {/* OS-Level Force-Stop & Uninstall Lock (Android Device Owner) */}

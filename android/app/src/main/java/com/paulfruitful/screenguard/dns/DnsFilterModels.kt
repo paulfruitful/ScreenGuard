@@ -104,6 +104,8 @@ data class DnsFilterConfig(
 data class DnsFilterStatus(
     val active: Boolean,
     val prepared: Boolean,
+    val alwaysOnEnabled: Boolean = false,
+    val lockdownEnabled: Boolean = false,
     val profile: String,
     val profileLabel: String,
     val upstream: String,

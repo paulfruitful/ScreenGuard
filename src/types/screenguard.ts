@@ -357,6 +357,8 @@ export type DnsFilterProfile =
 export interface DnsFilterStatus {
   active: boolean;
   prepared: boolean;
+  alwaysOnEnabled?: boolean;
+  lockdownEnabled?: boolean;
   profile: DnsFilterProfile;
   profileLabel: string;
   upstream: string;

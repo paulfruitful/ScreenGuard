@@ -442,6 +442,27 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         val isWindowsChanged = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         val allowForPip = lastKnownHasPipWindow || isWindowsChanged
         if (activePkg.isBlank() || activePkg == "None") return
+
+        // Transparent Settings Force-Stop / Tamper Guard (runs off main thread, only on Settings/App-Info
+        // packages when Protection Lock is active; redirects away with a clear explanation card).
+        if (SettingsTamperGuard.isWatchedSettingsPackage(activePkg) &&
+            (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        ) {
+            val inlineSnapshot = freshInlineText
+            val pkgSnapshot = activePkg
+            serviceScope.launch {
+                try {
+                    SettingsTamperGuard.inspectAndGuardIfNeeded(
+                        service = this@ScreenGuardAccessibilityService,
+                        packageName = pkgSnapshot,
+                        inlineText = inlineSnapshot
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         if (!allowForPip &&
             (activePkg == SELF_PACKAGE ||
                 ActiveWindowResolver.isLauncherPackage(activePkg) ||

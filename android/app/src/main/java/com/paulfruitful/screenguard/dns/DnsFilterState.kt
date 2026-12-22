@@ -31,6 +31,12 @@ object DnsFilterState {
     @Volatile
     var serviceRunning: Boolean = false
 
+    @Volatile
+    var alwaysOnEnabled: Boolean = false
+
+    @Volatile
+    var lockdownEnabled: Boolean = false
+
     /** Live config used by the VPN worker so edits apply without a restart. */
     @Volatile
     var currentConfig: DnsFilterConfig = DnsFilterConfig()
@@ -122,6 +128,8 @@ object DnsFilterState {
         return DnsFilterStatus(
             active = serviceRunning,
             prepared = prepared,
+            alwaysOnEnabled = serviceRunning && alwaysOnEnabled,
+            lockdownEnabled = serviceRunning && lockdownEnabled,
             profile = config.profile,
             profileLabel = DnsFilterProfiles.labelFor(config.profile),
             upstream = DnsFilterProfiles.upstreamFor(config.profile, config.customHost),
