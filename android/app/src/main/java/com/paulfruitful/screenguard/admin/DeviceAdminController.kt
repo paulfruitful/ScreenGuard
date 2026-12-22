@@ -6,21 +6,37 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.UserManager
 import android.provider.Settings
 import com.paulfruitful.screenguard.accountability.DeviceEnforcementState
+import com.paulfruitful.screenguard.storage.ActivityLogRecord
+import com.paulfruitful.screenguard.storage.LocalStorage
 
 /**
- * Transparent, read-mostly wrapper around Android device-management APIs.
+ * Wrapper around Android Device Administration & opt-in Device Owner policies.
  *
- * Device administrator (BIND_DEVICE_ADMIN) is NOT uninstall protection. Since Android 7,
- * the system shows a deactivation dialog before removing an active administrator, and the
- * user can always deactivate it in Android Settings. The only powerful supported action we
- * request is `force-lock` (lock the screen now), disclosed in the activation screen.
+ * - Standard Device Administrator (`BIND_DEVICE_ADMIN`): supports `force-lock` and accurate
+ *   activation/deactivation reporting. Does NOT grey out Force Stop or Uninstall on its own.
+ * - Optional Device Owner Mode (self-provisioned by the device owner via ADB):
+ *   When `dpm.isDeviceOwnerApp(packageName)` is true, Screen Guard applies OS-level
+ *   anti-tamper protections:
+ *   1. `setUninstallBlocked(admin, packageName, true)` — greys out **Uninstall** for Screen Guard.
+ *   2. `addUserRestriction(admin, UserManager.DISALLOW_APPS_CONTROL)` — greys out **Force stop**,
+ *      **Clear storage/cache**, and **Disable** in Android Settings.
+ *   3. `addUserRestriction(admin, UserManager.DISALLOW_SAFE_BOOT)` — blocks Safe Mode bypass.
  *
- * Device Owner privileges are only enumerated here for honest status reporting. This app
- * does not provision itself as Device Owner and does not apply owner-only policies.
+ * Deliberately NEVER sets `DISALLOW_INSTALL_APPS`, `DISALLOW_FACTORY_RESET`, or
+ * `DISALLOW_DEBUGGING_FEATURES`, so in-place app updates, ADB, and clean unenrollment remain safe.
  */
 object DeviceAdminController {
+
+    const val DEFAULT_PACKAGE_NAME = "com.paulfruitful.screenguard"
+    const val RECEIVER_SHORT_NAME = ".admin.ScreenGuardDeviceAdminReceiver"
+
+    fun buildAdbProvisionCommand(packageName: String = DEFAULT_PACKAGE_NAME): String {
+        val pkg = packageName.ifBlank { DEFAULT_PACKAGE_NAME }
+        return "adb shell dpm set-device-owner $pkg/$RECEIVER_SHORT_NAME"
+    }
 
     fun componentName(context: Context): ComponentName =
         ComponentName(context, ScreenGuardDeviceAdminReceiver::class.java)
@@ -34,8 +50,15 @@ object DeviceAdminController {
         false
     }
 
+    fun isDeviceOwner(context: Context): Boolean = try {
+        policyManager(context)?.isDeviceOwnerApp(context.packageName) == true
+    } catch (_: Exception) {
+        false
+    }
+
     fun currentState(context: Context): DeviceEnforcementState {
-        val dpm = policyManager(context) ?: return DeviceEnforcementState()
+        val adbCmd = buildAdbProvisionCommand(context.packageName)
+        val dpm = policyManager(context) ?: return DeviceEnforcementState(adbProvisionCommand = adbCmd)
         val component = componentName(context)
         val adminActive = try {
             dpm.isAdminActive(component)
@@ -65,13 +88,138 @@ object DeviceAdminController {
         } else {
             false
         }
+
+        var forceStopBlocked = false
+        var safeBootBlocked = false
+        if (ownerActive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                val restrictions = dpm.getUserRestrictions(component)
+                forceStopBlocked = restrictions.getBoolean(UserManager.DISALLOW_APPS_CONTROL, false)
+                safeBootBlocked = restrictions.getBoolean(UserManager.DISALLOW_SAFE_BOOT, false)
+            } catch (_: Exception) {
+            }
+        }
+
         return DeviceEnforcementState(
             deviceAdminActive = adminActive,
             deviceAdminComponent = component.flattenToString(),
             deviceOwnerActive = ownerActive,
             profileOwnerActive = profileOwnerActive,
-            managedUninstallPolicyActive = uninstallPolicy
+            managedUninstallPolicyActive = uninstallPolicy,
+            forceStopBlocked = forceStopBlocked,
+            safeBootBlocked = safeBootBlocked,
+            adbProvisionCommand = adbCmd
         )
+    }
+
+    /**
+     * Applies true OS-level Force-Stop, Clear-Data, Safe-Mode, and Uninstall protection when
+     * Screen Guard is enrolled as Android Device Owner.
+     */
+    fun applyDeviceOwnerProtection(context: Context): DeviceEnforcementState {
+        val appCtx = context.applicationContext
+        val dpm = policyManager(appCtx) ?: return currentState(appCtx)
+        val component = componentName(appCtx)
+        if (!isDeviceOwner(appCtx)) {
+            return currentState(appCtx)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                dpm.setUninstallBlocked(component, appCtx.packageName, true)
+                dpm.addUserRestriction(component, UserManager.DISALLOW_APPS_CONTROL)
+                dpm.addUserRestriction(component, UserManager.DISALLOW_SAFE_BOOT)
+            }
+            LocalStorage.init(appCtx)
+            LocalStorage.appendActivityLog(
+                appCtx,
+                ActivityLogRecord(
+                    type = "ACCOUNTABILITY",
+                    title = "OS Force-Stop & Uninstall Lock Applied (Device Owner)",
+                    detail = "Enabled Android Device Owner setUninstallBlocked, DISALLOW_APPS_CONTROL (Force Stop / Clear Data disabled), and DISALLOW_SAFE_BOOT.",
+                    packageName = appCtx.packageName
+                )
+            )
+        } catch (_: Exception) {
+        }
+        return currentState(appCtx)
+    }
+
+    /**
+     * Suspends OS-level Force-Stop, Clear-Data, Safe-Mode, and Uninstall restrictions while
+     * keeping Device Owner enrollment intact (so re-locking is a single tap).
+     * Callers MUST verify that Protection Lock / Lock for Life is NOT active before invoking.
+     */
+    fun clearDeviceOwnerProtection(context: Context): DeviceEnforcementState {
+        val appCtx = context.applicationContext
+        val dpm = policyManager(appCtx) ?: return currentState(appCtx)
+        val component = componentName(appCtx)
+        if (!isDeviceOwner(appCtx)) {
+            return currentState(appCtx)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                dpm.clearUserRestriction(component, UserManager.DISALLOW_APPS_CONTROL)
+                dpm.clearUserRestriction(component, UserManager.DISALLOW_SAFE_BOOT)
+                dpm.setUninstallBlocked(component, appCtx.packageName, false)
+            }
+            LocalStorage.init(appCtx)
+            LocalStorage.appendActivityLog(
+                appCtx,
+                ActivityLogRecord(
+                    type = "ACCOUNTABILITY",
+                    title = "OS Force-Stop & Uninstall Lock Suspended",
+                    detail = "Cleared DISALLOW_APPS_CONTROL, DISALLOW_SAFE_BOOT, and uninstall block.",
+                    packageName = appCtx.packageName
+                )
+            )
+        } catch (_: Exception) {
+        }
+        return currentState(appCtx)
+    }
+
+    /**
+     * Cleanly unenrolls Screen Guard as Device Owner without requiring a factory reset:
+     * clears all user restrictions and uninstall block first, then calls `clearDeviceOwnerApp`.
+     * Callers MUST verify that Protection Lock / Lock for Life is NOT active before invoking.
+     */
+    @Suppress("DEPRECATION")
+    fun removeDeviceOwner(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val dpm = policyManager(appCtx) ?: return false
+        if (!isDeviceOwner(appCtx)) return false
+        return try {
+            clearDeviceOwnerProtection(appCtx)
+            dpm.clearDeviceOwnerApp(appCtx.packageName)
+            LocalStorage.init(appCtx)
+            LocalStorage.appendActivityLog(
+                appCtx,
+                ActivityLogRecord(
+                    type = "ACCOUNTABILITY",
+                    title = "Device Owner Unenrolled",
+                    detail = "Cleared all Device Owner restrictions and removed Screen Guard as Device Owner.",
+                    packageName = appCtx.packageName
+                )
+            )
+            !isDeviceOwner(appCtx)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Pure JVM-testable helper summarizing technical enforcement level from a [DeviceEnforcementState].
+     */
+    fun resolveTechnicalEnforcementCode(state: DeviceEnforcementState): String = when {
+        state.deviceOwnerActive && state.forceStopBlocked && state.managedUninstallPolicyActive ->
+            "DEVICE_OWNER_FORCE_STOP_AND_UNINSTALL_LOCKED"
+        state.deviceOwnerActive && state.managedUninstallPolicyActive ->
+            "DEVICE_OWNER_POLICY_OBSERVED"
+        state.deviceOwnerActive ->
+            "DEVICE_OWNER_READY"
+        state.deviceAdminActive ->
+            "DEVICE_ADMIN_SUPPORT_ONLY"
+        else ->
+            "NONE"
     }
 
     fun buildActivationIntent(context: Context): Intent =

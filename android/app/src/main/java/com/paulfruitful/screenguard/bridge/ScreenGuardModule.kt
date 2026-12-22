@@ -736,6 +736,9 @@ class ScreenGuardModule(
                 putBoolean("profileOwnerActive", state.profileOwnerActive)
                 putBoolean("deviceAdminActive", state.deviceAdminActive)
                 putBoolean("managedUninstallPolicyActive", state.managedUninstallPolicyActive)
+                putBoolean("forceStopBlocked", state.forceStopBlocked)
+                putBoolean("safeBootBlocked", state.safeBootBlocked)
+                putString("adbProvisionCommand", state.adbProvisionCommand)
                 putString(
                     "provisioningState",
                     if (state.deviceOwnerActive) {
@@ -749,6 +752,80 @@ class ScreenGuardModule(
             })
         } catch (e: Exception) {
             promise.reject("ERR_MANAGED_STATUS", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun applyDeviceOwnerProtection(promise: Promise) {
+        try {
+            val appCtx = reactContext.applicationContext
+            if (!DeviceAdminController.isDeviceOwner(appCtx)) {
+                promise.reject(
+                    "ERR_NOT_DEVICE_OWNER",
+                    "Screen Guard is not enrolled as Device Owner. Run the ADB provisioning command first."
+                )
+                return
+            }
+            DeviceAdminController.applyDeviceOwnerProtection(appCtx)
+            val status = AccountabilityManager.getStatus(appCtx)
+            EventBridge.emitAccountabilityStatus(status)
+            promise.resolve(EventBridge.accountabilityStatusToWritableMap(status))
+        } catch (e: Exception) {
+            promise.reject("ERR_DEVICE_OWNER_APPLY", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun clearDeviceOwnerProtection(promise: Promise) {
+        try {
+            val appCtx = reactContext.applicationContext
+            if (AccountabilityManager.isLockForLifeActive(appCtx)) {
+                promise.reject(
+                    "ERR_LOCKED_FOR_LIFE",
+                    "Lock for Life is active. OS Force-Stop & Uninstall Lock cannot be suspended."
+                )
+                return
+            }
+            if (AccountabilityManager.isLockActive(appCtx)) {
+                promise.reject(
+                    "ERR_PROTECTION_LOCKED",
+                    "Unlock Protection Lock with your 5-minute Cool-Off + PIN before suspending OS Force-Stop Lock."
+                )
+                return
+            }
+            DeviceAdminController.clearDeviceOwnerProtection(appCtx)
+            val status = AccountabilityManager.getStatus(appCtx)
+            EventBridge.emitAccountabilityStatus(status)
+            promise.resolve(EventBridge.accountabilityStatusToWritableMap(status))
+        } catch (e: Exception) {
+            promise.reject("ERR_DEVICE_OWNER_CLEAR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun removeDeviceOwner(promise: Promise) {
+        try {
+            val appCtx = reactContext.applicationContext
+            if (AccountabilityManager.isLockForLifeActive(appCtx)) {
+                promise.reject(
+                    "ERR_LOCKED_FOR_LIFE",
+                    "Lock for Life is active. Device Owner cannot be removed."
+                )
+                return
+            }
+            if (AccountabilityManager.isLockActive(appCtx)) {
+                promise.reject(
+                    "ERR_PROTECTION_LOCKED",
+                    "Unlock Protection Lock with your 5-minute Cool-Off + PIN before removing Device Owner."
+                )
+                return
+            }
+            DeviceAdminController.removeDeviceOwner(appCtx)
+            val status = AccountabilityManager.getStatus(appCtx)
+            EventBridge.emitAccountabilityStatus(status)
+            promise.resolve(EventBridge.accountabilityStatusToWritableMap(status))
+        } catch (e: Exception) {
+            promise.reject("ERR_DEVICE_OWNER_REMOVE", e.message, e)
         }
     }
 

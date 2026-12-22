@@ -27,6 +27,9 @@ interface Props {
   onActivateAdmin: () => Promise<boolean>;
   onOpenAdminSettings: () => void;
   onDeactivateAdmin: () => Promise<boolean>;
+  onApplyDeviceOwnerProtection: () => Promise<AccountabilityStatus | null>;
+  onClearDeviceOwnerProtection: () => Promise<AccountabilityStatus | null>;
+  onRemoveDeviceOwner: () => Promise<AccountabilityStatus | null>;
   onRefresh: () => void;
 }
 
@@ -53,6 +56,9 @@ export function UninstallProtectionScreen({
   onActivateAdmin,
   onOpenAdminSettings,
   onDeactivateAdmin,
+  onApplyDeviceOwnerProtection,
+  onClearDeviceOwnerProtection,
+  onRemoveDeviceOwner,
   onRefresh,
 }: Props) {
   const [lockMode, setLockMode] = useState<'PIN' | 'LIFE'>('PIN');
@@ -68,6 +74,13 @@ export function UninstallProtectionScreen({
   const isLockedForLife = Boolean(status.active && status.lockForLife);
   const coolOffGateUnlocked = Boolean(status.coolOffGateUnlocked);
   const isAdminActive = status.deviceAdminActive;
+  const isDeviceOwner = Boolean(status.deviceOwnerActive);
+  const isForceStopBlocked = Boolean(status.forceStopBlocked);
+  const isUninstallBlocked = Boolean(status.managedUninstallPolicyActive);
+  const isSafeBootBlocked = Boolean(status.safeBootBlocked);
+  const adbCmd =
+    status.adbProvisionCommand ||
+    'adb shell dpm set-device-owner com.paulfruitful.screenguard/.admin.ScreenGuardDeviceAdminReceiver';
 
   const runAction = async <T,>(action: () => Promise<T>): Promise<T | null> => {
     setBusy(true);
@@ -515,6 +528,104 @@ export function UninstallProtectionScreen({
             </Text>
           )}
         </View>
+
+        {/* OS-Level Force-Stop & Uninstall Lock (Android Device Owner) */}
+        <View style={styles.card}>
+          <View style={styles.statusHeader}>
+            <Text style={styles.cardTitle}>OS Force-Stop Lock</Text>
+            <View
+              style={[
+                styles.statusBadge,
+                isDeviceOwner && isForceStopBlocked
+                  ? styles.badgeLocked
+                  : styles.badgeUnlocked,
+              ]}>
+              <Text
+                style={[
+                  styles.statusBadgeText,
+                  isDeviceOwner && isForceStopBlocked
+                    ? styles.badgeTextLocked
+                    : styles.badgeTextUnlocked,
+                ]}>
+                {isDeviceOwner && isForceStopBlocked
+                  ? 'OS LOCKED'
+                  : isDeviceOwner
+                  ? 'READY'
+                  : 'ADB SETUP'}
+              </Text>
+            </View>
+          </View>
+
+          <GuardItem
+            active={isForceStopBlocked}
+            label="Force Stop & Clear Data greyed out by Android OS"
+          />
+          <GuardItem
+            active={isUninstallBlocked}
+            label="Uninstall blocked by Android OS (updates still work)"
+          />
+          <GuardItem
+            active={isSafeBootBlocked}
+            label="Safe Mode reboot bypass blocked"
+          />
+
+          {isDeviceOwner ? (
+            !isForceStopBlocked || !isUninstallBlocked ? (
+              <Pressable
+                disabled={busy}
+                onPress={() => void runAction(() => onApplyDeviceOwnerProtection())}
+                style={[styles.primaryButton, {marginTop: spacing.sm}, busy && styles.disabled]}>
+                <Text style={styles.primaryButtonText}>
+                  Enable OS Force-Stop & Uninstall Lock
+                </Text>
+              </Pressable>
+            ) : !isLocked ? (
+              <View style={[styles.rowButtons, {marginTop: spacing.sm}]}>
+                <Pressable
+                  disabled={busy}
+                  onPress={() => void runAction(() => onClearDeviceOwnerProtection())}
+                  style={[styles.secondaryButton, {flex: 1}]}>
+                  <Text style={styles.secondaryButtonText}>
+                    Suspend OS Lock
+                  </Text>
+                </Pressable>
+                <Pressable
+                  disabled={busy}
+                  onPress={() => void runAction(() => onRemoveDeviceOwner())}
+                  style={[styles.secondaryButton, {flex: 1}]}>
+                  <Text style={styles.secondaryButtonText}>
+                    Remove Device Owner
+                  </Text>
+                </Pressable>
+              </View>
+            ) : (
+              <Text style={styles.lockedHint}>
+                Force Stop, Clear Data, Safe Mode, and Uninstall are locked at
+                the Android OS level while Protection Lock is active.
+              </Text>
+            )
+          ) : (
+            <View style={styles.adbGuideBox}>
+              <Text style={styles.adbGuideTitle}>
+                How to enable true OS-level Force Stop blocking:
+              </Text>
+              <Text style={styles.adbGuideStep}>
+                1. Temporarily remove all accounts (Google/Xiaomi/WhatsApp) in
+                Android Settings → Accounts.
+              </Text>
+              <Text style={styles.adbGuideStep}>
+                2. Connect phone via USB and run this ADB command from your PC:
+              </Text>
+              <Text selectable style={styles.adbCommandText}>
+                {adbCmd}
+              </Text>
+              <Text style={styles.adbGuideStep}>
+                3. Sign back into your accounts immediately after — Force Stop
+                and Uninstall are now greyed out by Android.
+              </Text>
+            </View>
+          )}
+        </View>
       </View>
     </ScrollView>
   );
@@ -865,5 +976,31 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     color: colors.textSecondary,
     marginBottom: 4,
+  },
+  adbGuideBox: {
+    marginTop: spacing.sm,
+    backgroundColor: colors.background,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    gap: 6,
+  },
+  adbGuideTitle: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  adbGuideStep: {
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.textSecondary,
+  },
+  adbCommandText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    color: colors.royalBlue,
+    backgroundColor: colors.surface,
+    borderRadius: radius.sm,
+    padding: spacing.sm,
+    fontFamily: 'monospace',
   },
 });

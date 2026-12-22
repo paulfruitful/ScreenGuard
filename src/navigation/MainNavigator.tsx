@@ -84,6 +84,9 @@ export function MainNavigator() {
     openDeviceAdminSettings,
     deactivateDeviceAdmin,
     lockDeviceViaAdmin,
+    applyDeviceOwnerProtection,
+    clearDeviceOwnerProtection,
+    removeDeviceOwner,
     requestDnsFilterPermission,
     startDnsFilter,
     stopDnsFilter,
@@ -241,6 +244,9 @@ export function MainNavigator() {
               onActivateAdmin={activateDeviceAdmin}
               onOpenAdminSettings={openDeviceAdminSettings}
               onDeactivateAdmin={deactivateDeviceAdmin}
+              onApplyDeviceOwnerProtection={applyDeviceOwnerProtection}
+              onClearDeviceOwnerProtection={clearDeviceOwnerProtection}
+              onRemoveDeviceOwner={removeDeviceOwner}
               onRefresh={refreshAll}
             />
           )}

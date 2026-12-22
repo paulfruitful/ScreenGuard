@@ -141,12 +141,7 @@ object AccountabilityManager {
             val enforcement = DeviceAdminController.currentState(
                 context?.applicationContext ?: appContext!!
             )
-            val technicalEnforcement = when {
-                enforcement.deviceOwnerActive && enforcement.managedUninstallPolicyActive ->
-                    "DEVICE_OWNER_POLICY_OBSERVED"
-                enforcement.deviceAdminActive -> "DEVICE_ADMIN_SUPPORT_ONLY"
-                else -> "NONE"
-            }
+            val technicalEnforcement = DeviceAdminController.resolveTechnicalEnforcementCode(enforcement)
             val uninstallEnforced = enforcement.deviceOwnerActive &&
                 enforcement.managedUninstallPolicyActive
 
@@ -198,6 +193,9 @@ object AccountabilityManager {
                 deviceOwnerActive = enforcement.deviceOwnerActive,
                 profileOwnerActive = enforcement.profileOwnerActive,
                 managedUninstallPolicyActive = enforcement.managedUninstallPolicyActive,
+                forceStopBlocked = enforcement.forceStopBlocked,
+                safeBootBlocked = enforcement.safeBootBlocked,
+                adbProvisionCommand = enforcement.adbProvisionCommand,
                 technicalEnforcement = technicalEnforcement,
                 uninstallEnforcementActive = uninstallEnforced,
                 enforcementSummary = buildEnforcementSummary(
@@ -269,6 +267,10 @@ object AccountabilityManager {
                 lastEventTimestampMs = now
             )
             saveState(newState, context)
+            val ownerCtx = context?.applicationContext ?: appContext
+            if (ownerCtx != null && DeviceAdminController.isDeviceOwner(ownerCtx)) {
+                DeviceAdminController.applyDeviceOwnerProtection(ownerCtx)
+            }
             appendLog(
                 context,
                 newState.lastEvent,
@@ -402,6 +404,9 @@ object AccountabilityManager {
                 lastEventTimestampMs = now
             )
             saveState(updated, context)
+            if (DeviceAdminController.isDeviceOwner(ctx)) {
+                DeviceAdminController.clearDeviceOwnerProtection(ctx)
+            }
             appendLog(
                 context,
                 updated.lastEvent,
@@ -478,14 +483,16 @@ object AccountabilityManager {
         uninstallEnforced: Boolean,
         state: DeviceEnforcementState
     ): String = when {
+        state.deviceOwnerActive && state.forceStopBlocked && uninstallEnforced ->
+            "Android Device Owner protection is active: Force Stop, Clear Data, Safe Mode, and Uninstall are locked by the Android OS."
         uninstallEnforced ->
-            "A Device Owner uninstall policy is observed on this package. Only an authorized manager can change it."
+            "Android Device Owner uninstall protection is active on this package."
         state.deviceOwnerActive ->
-            "Device Owner enrollment is active. No uninstall policy enforced by this app is active."
+            "Device Owner enrollment is active. Enable Protection Lock or apply OS Force-Stop Lock to grey out Force Stop and Uninstall."
         state.deviceAdminActive ->
-            "Device administrator is active for Screen Guard. It can lock the screen and reports its own state; it does NOT prevent uninstall. Remove it in Android Settings > Security > Device administrators."
+            "Device administrator is active for Screen Guard. It blocks quick uninstall and locks the screen on tamper, but does not block Force Stop unless Device Owner is enrolled."
         else ->
-            "No Android enforcement is active. Uninstall Protection is an accountability commitment only; Android Settings and uninstall remain fully available."
+            "No Android enforcement is active. Enroll Device Owner via ADB for OS-level Force Stop & Uninstall protection."
     }
 
     private fun appendLog(

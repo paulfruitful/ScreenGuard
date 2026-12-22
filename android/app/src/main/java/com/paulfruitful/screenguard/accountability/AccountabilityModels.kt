@@ -81,7 +81,10 @@ data class DeviceEnforcementState(
     val deviceAdminComponent: String = "",
     val deviceOwnerActive: Boolean = false,
     val profileOwnerActive: Boolean = false,
-    val managedUninstallPolicyActive: Boolean = false
+    val managedUninstallPolicyActive: Boolean = false,
+    val forceStopBlocked: Boolean = false,
+    val safeBootBlocked: Boolean = false,
+    val adbProvisionCommand: String = ""
 )
 
 /**
@@ -121,6 +124,9 @@ data class AccountabilityStatus(
     val deviceOwnerActive: Boolean,
     val profileOwnerActive: Boolean,
     val managedUninstallPolicyActive: Boolean,
+    val forceStopBlocked: Boolean = false,
+    val safeBootBlocked: Boolean = false,
+    val adbProvisionCommand: String = "",
     val technicalEnforcement: String,
     val uninstallEnforcementActive: Boolean,
     val enforcementSummary: String,

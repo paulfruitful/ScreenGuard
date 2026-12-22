@@ -88,6 +88,9 @@ interface ScreenGuardNativeModuleSpec {
   requestDeviceAdminDeactivation(): Promise<boolean>;
   lockDeviceViaAdmin(): Promise<boolean>;
   getManagedDeviceStatus(): Promise<ManagedDeviceStatus>;
+  applyDeviceOwnerProtection(): Promise<AccountabilityStatus>;
+  clearDeviceOwnerProtection(): Promise<AccountabilityStatus>;
+  removeDeviceOwner(): Promise<AccountabilityStatus>;
   getDnsFilterStatus(): Promise<DnsFilterStatus>;
   requestDnsFilterPermission(): Promise<boolean>;
   startDnsFilter(): Promise<DnsFilterStatus>;
@@ -263,6 +266,10 @@ export const DEFAULT_ACCOUNTABILITY_STATUS: AccountabilityStatus = {
   deviceOwnerActive: false,
   profileOwnerActive: false,
   managedUninstallPolicyActive: false,
+  forceStopBlocked: false,
+  safeBootBlocked: false,
+  adbProvisionCommand:
+    'adb shell dpm set-device-owner com.paulfruitful.screenguard/.admin.ScreenGuardDeviceAdminReceiver',
   technicalEnforcement: 'NONE',
   uninstallEnforcementActive: false,
   enforcementSummary:
@@ -656,6 +663,21 @@ export const ScreenGuardNative = {
   async getManagedDeviceStatus(): Promise<ManagedDeviceStatus> {
     const mod = ensureNativeModule();
     return mod.getManagedDeviceStatus();
+  },
+
+  async applyDeviceOwnerProtection(): Promise<AccountabilityStatus> {
+    const mod = ensureNativeModule();
+    return mod.applyDeviceOwnerProtection();
+  },
+
+  async clearDeviceOwnerProtection(): Promise<AccountabilityStatus> {
+    const mod = ensureNativeModule();
+    return mod.clearDeviceOwnerProtection();
+  },
+
+  async removeDeviceOwner(): Promise<AccountabilityStatus> {
+    const mod = ensureNativeModule();
+    return mod.removeDeviceOwner();
   },
 
   async getDnsFilterStatus(): Promise<DnsFilterStatus> {

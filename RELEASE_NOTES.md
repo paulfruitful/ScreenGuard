@@ -1,4 +1,4 @@
-# Screen Guard v1.7.1 — Release Notes
+# Screen Guard v1.8.0 — Release Notes
 
 **Browse Safe. Live Free.**  
 *Release Date: December 22, 2026 | Platform: Android 11–17 (32-bit & 64-bit ARM)*
@@ -7,24 +7,23 @@
 
 ## Overview
 
-Screen Guard v1.7.1 introduces a multi-stage Picture-in-Picture (PiP) terminator that reliably closes floating PiP videos behind the opaque Protective Shield when tapping **Return to Safe Browsing**, entering the **Cool-Off Room**, or opening **Scripture**—eliminating the PiP re-trigger and Cool-Off loop.
+Screen Guard v1.8.0 adds **Android Device Owner Mode** for true OS-level **Force Stop, Clear Data, Safe Mode, and Uninstall protection**—physically greying out Force Stop and Uninstall inside Android Settings when self-provisioned via ADB.
 
 ---
 
-## What's New in v1.7.1
+## What's New in v1.8.0
 
-### Guaranteed Picture-in-Picture (PiP) Dismissal Behind the Opaque Shield
-- **Multi-Stage `PipDismissController`:** When a floating PiP video is active and you tap **Return to Safe Browsing** (or enter **Cool-Off** / open **Scripture**), Screen Guard keeps the Protective Shield 100% opaque while terminating the PiP window underneath:
-  - **Stage 1A:** Taps the PiP window to wake SystemUI controls and clicks any `Close` / `Dismiss` accessibility node.
-  - **Stage 1B:** Drags the PiP window smoothly to Android's universal bottom-center dismiss circle (`50% W, 89% H`) via Accessibility gestures.
-  - **Stage 1C:** Wakes controls and taps the top-right `X` close corner inside the PiP box.
-  - **Stage 2 (`PipEvictionActivity`):** Launches an ephemeral blank internal PiP activity for ~160 ms to evict stubborn third-party PiP windows from Android's single pinned-task slot, then immediately removes itself (`finishAndRemoveTask()`).
-  - **Stage 3:** Expands stubborn OEM freeform windows, sends `BACK` × 2 + `HOME`, pauses media, and kills the background process now that the PiP is no longer visible.
-- **No PiP Re-Trigger or Cool-Off Loop:** Screen Guard pauses frame scanning and trigger counting while `PipDismissController` is actively closing a PiP window, preventing repeated shield activations and accidental Cool-Off escalations.
+### OS-Level Force-Stop & Uninstall Lock (Android Device Owner Mode)
+- **OS-Enforced Policies:** When enrolled as Android Device Owner (`adb shell dpm set-device-owner com.paulfruitful.screenguard/.admin.ScreenGuardDeviceAdminReceiver`), Screen Guard applies:
+  - `UserManager.DISALLOW_APPS_CONTROL` — physically greys out **Force stop**, **Clear storage/cache**, and **Disable** in Android Settings.
+  - `DevicePolicyManager.setUninstallBlocked(true)` — blocks uninstallation of Screen Guard at the OS level while keeping in-place updates working normally.
+  - `UserManager.DISALLOW_SAFE_BOOT` — prevents rebooting into Safe Mode to bypass protection.
+- **Automatic Sync with Protection Lock & Boot:** OS Force-Stop & Uninstall protection activates automatically upon Device Owner enrollment, when Protection Lock / Lock for Life is enabled, and across reboots.
+- **Protect Tab Controls & Clean Unenrollment:** Added a dedicated **OS Force-Stop Lock** card in the **Protect** tab showing live enforcement checkmarks, one-tap lock activation, ADB provisioning instructions, and clean **Suspend OS Lock** / **Remove Device Owner** controls (gated behind unlocking Protection Lock—no factory reset required).
 
 ---
 
 ## Privacy Guarantee
 
-- **100% On-Device Processing:** All PiP detection, dismissal gestures, and protection logic stay strictly on your device.
+- **100% On-Device Processing:** All visual protection, PiP dismissal, DNS filtering, and Device Owner policies stay strictly on your device.
 - **Zero External Uploads:** No screenshots, audio, browsing history, or secrets are ever uploaded.

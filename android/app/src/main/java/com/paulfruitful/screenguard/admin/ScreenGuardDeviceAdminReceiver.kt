@@ -19,7 +19,30 @@ class ScreenGuardDeviceAdminReceiver : DeviceAdminReceiver() {
 
     override fun onEnabled(context: Context, intent: Intent) {
         super.onEnabled(context, intent)
-        log(context, "DEVICE_ADMIN_ENABLED", "Device administrator enabled", "Screen Guard can now lock the screen on request. This does not prevent uninstall.")
+        if (DeviceAdminController.isDeviceOwner(context)) {
+            DeviceAdminController.applyDeviceOwnerProtection(context)
+            log(
+                context,
+                "DEVICE_ADMIN_ENABLED",
+                "Device Owner enabled (Force Stop & Uninstall locked)",
+                "Screen Guard is enrolled as Android Device Owner. Force Stop, Clear Data, Safe Mode, and Uninstall are locked at the OS level."
+            )
+        } else {
+            log(
+                context,
+                "DEVICE_ADMIN_ENABLED",
+                "Device administrator enabled",
+                "Screen Guard can now lock the screen on request. Enroll Device Owner via ADB for OS-level Force Stop blocking."
+            )
+        }
+        publish(context)
+    }
+
+    override fun onProfileProvisioningComplete(context: Context, intent: Intent) {
+        super.onProfileProvisioningComplete(context, intent)
+        if (DeviceAdminController.isDeviceOwner(context)) {
+            DeviceAdminController.applyDeviceOwnerProtection(context)
+        }
         publish(context)
     }
 

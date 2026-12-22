@@ -6,6 +6,7 @@ import android.content.Intent
 import com.paulfruitful.screenguard.accessibility.AccessibilityDisconnectAlertManager
 import com.paulfruitful.screenguard.accessibility.ProtectionHealthJobService
 import com.paulfruitful.screenguard.accountability.AccountabilityManager
+import com.paulfruitful.screenguard.admin.DeviceAdminController
 import com.paulfruitful.screenguard.dns.DnsFilterVpnService
 import com.paulfruitful.screenguard.storage.ActivityLogRecord
 import com.paulfruitful.screenguard.storage.LocalStorage
@@ -26,6 +27,9 @@ class AppLifecycleReceiver : BroadcastReceiver() {
         try {
             LocalStorage.init(context)
             AccountabilityManager.init(context)
+            if (DeviceAdminController.isDeviceOwner(context) && AccountabilityManager.isLockActive(context)) {
+                DeviceAdminController.applyDeviceOwnerProtection(context)
+            }
             DnsFilterVpnService.startIfPreparedAndEnabled(context)
             ProtectionHealthJobService.ensurePeriodicScheduled(context)
             ProtectionHealthJobService.scheduleRecoveryCheck(context, delayMs = 6_000L)

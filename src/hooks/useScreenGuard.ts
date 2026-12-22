@@ -763,6 +763,61 @@ export function useScreenGuard() {
     }
   }, []);
 
+  const applyDeviceOwnerProtection = useCallback(async () => {
+    try {
+      setLastError(null);
+      const next = await ScreenGuardNative.applyDeviceOwnerProtection();
+      if (isMountedRef.current) {
+        setAccountability(next);
+      }
+      await refreshAll();
+      return next;
+    } catch (err: unknown) {
+      setLastError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to apply OS Force-Stop & Uninstall Lock',
+      );
+      return null;
+    }
+  }, [refreshAll]);
+
+  const clearDeviceOwnerProtection = useCallback(async () => {
+    try {
+      setLastError(null);
+      const next = await ScreenGuardNative.clearDeviceOwnerProtection();
+      if (isMountedRef.current) {
+        setAccountability(next);
+      }
+      await refreshAll();
+      return next;
+    } catch (err: unknown) {
+      setLastError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to suspend OS Force-Stop Lock',
+      );
+      return null;
+    }
+  }, [refreshAll]);
+
+  const removeDeviceOwner = useCallback(async () => {
+    try {
+      setLastError(null);
+      const next = await ScreenGuardNative.removeDeviceOwner();
+      if (isMountedRef.current) {
+        setAccountability(next);
+      }
+      await refreshAll();
+      return next;
+    } catch (err: unknown) {
+      setLastError(
+        err instanceof Error ? err.message : 'Unable to unenroll Device Owner',
+      );
+      return null;
+    }
+  }, [refreshAll]);
+
   const applyDnsFilterResult = useCallback(
     async (next: DnsFilterStatus | null) => {
       if (next && isMountedRef.current) {
@@ -958,6 +1013,9 @@ export function useScreenGuard() {
     openDeviceAdminSettings,
     deactivateDeviceAdmin,
     lockDeviceViaAdmin,
+    applyDeviceOwnerProtection,
+    clearDeviceOwnerProtection,
+    removeDeviceOwner,
     requestDnsFilterPermission,
     startDnsFilter,
     stopDnsFilter,

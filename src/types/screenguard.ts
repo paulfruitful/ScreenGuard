@@ -335,6 +335,9 @@ export interface AccountabilityStatus {
   deviceOwnerActive: boolean;
   profileOwnerActive: boolean;
   managedUninstallPolicyActive: boolean;
+  forceStopBlocked?: boolean;
+  safeBootBlocked?: boolean;
+  adbProvisionCommand?: string;
   technicalEnforcement: string;
   uninstallEnforcementActive: boolean;
   enforcementSummary: string;
@@ -383,6 +386,9 @@ export interface ManagedDeviceStatus {
   profileOwnerActive: boolean;
   deviceAdminActive: boolean;
   managedUninstallPolicyActive: boolean;
+  forceStopBlocked?: boolean;
+  safeBootBlocked?: boolean;
+  adbProvisionCommand?: string;
   provisioningState: 'DEVICE_OWNER_ACTIVE' | 'PROFILE_OWNER_ACTIVE' | 'NOT_ENROLLED' | string;
 }
 
