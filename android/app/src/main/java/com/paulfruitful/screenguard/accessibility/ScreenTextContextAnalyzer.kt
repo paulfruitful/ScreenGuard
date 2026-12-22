@@ -30,6 +30,7 @@ object ScreenTextContextAnalyzer {
 
     private const val MAX_NODES_TO_SCAN = 64
     private const val MAX_SCAN_BUDGET_MS = 35L
+    private const val TEXT_BUFFER_TTL_MS = 4_000L
 
     private val EXPLICIT_PORN_DOMAINS = listOf(
         "pornhub.",
@@ -179,12 +180,38 @@ object ScreenTextContextAnalyzer {
     @Volatile
     private var rollingPackage: String = ""
 
-    fun getLatestSignal(): ScreenTextSignal = latestSignal
+    @Volatile
+    private var lastTextUpdatedElapsedMs: Long = 0L
+
+    fun getLatestSignal(): ScreenTextSignal {
+        val last = lastTextUpdatedElapsedMs
+        if (last > 0L && (SystemClock.elapsedRealtime() - last) > TEXT_BUFFER_TTL_MS) {
+            return ScreenTextSignal()
+        }
+        return latestSignal
+    }
 
     fun getLatestRawText(): String = try {
-        rollingTextBuffer.toString().trim()
+        val last = lastTextUpdatedElapsedMs
+        if (last > 0L && (SystemClock.elapsedRealtime() - last) > TEXT_BUFFER_TTL_MS) {
+            ""
+        } else {
+            rollingTextBuffer.toString().trim()
+        }
     } catch (_: Exception) {
         ""
+    }
+
+    fun ingestVisibleWindowText(pkg: String, visibleText: String) {
+        if (pkg.isBlank() || pkg == "com.paulfruitful.screenguard" || visibleText.isBlank()) return
+        try {
+            rollingPackage = pkg
+            val clipped = visibleText.take(600)
+            rollingTextBuffer = StringBuilder(clipped)
+            lastTextUpdatedElapsedMs = SystemClock.elapsedRealtime()
+            latestSignal = scoreText(clipped.lowercase(), false, 1L)
+        } catch (_: Exception) {
+        }
     }
 
     /**
@@ -207,15 +234,17 @@ object ScreenTextContextAnalyzer {
                 rollingPackage = pkg
                 rollingTextBuffer = StringBuilder(512)
                 latestSignal = ScreenTextSignal()
+                lastTextUpdatedElapsedMs = 0L
             } else if (event.eventType == android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-                // Keep rolling buffer fresh when user scrolls to a new tweet/post
-                if (rollingTextBuffer.length > 220) {
-                    rollingTextBuffer.delete(0, rollingTextBuffer.length - 120)
+                // Keep rolling buffer fresh when user scrolls to a new tweet/post so scrolled-past
+                // adult account names or links do not bleed onto subsequent non-sexual posts.
+                if (rollingTextBuffer.length > 100) {
+                    rollingTextBuffer.delete(0, rollingTextBuffer.length - 60)
                 }
             }
             val sb = rollingTextBuffer
-            if (sb.length > 900) {
-                sb.delete(0, sb.length - 450)
+            if (sb.length > 600) {
+                sb.delete(0, sb.length - 300)
             }
             var added = false
             val texts = event.text
@@ -236,6 +265,7 @@ object ScreenTextContextAnalyzer {
             }
             if (added) {
                 val durMs = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000L)
+                lastTextUpdatedElapsedMs = SystemClock.elapsedRealtime()
                 latestSignal = scoreText(sb.toString().lowercase(), false, durMs)
             }
         } catch (_: Exception) {

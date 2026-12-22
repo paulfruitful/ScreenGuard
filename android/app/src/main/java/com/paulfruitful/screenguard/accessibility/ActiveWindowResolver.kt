@@ -322,14 +322,87 @@ object ActiveWindowResolver {
     }
 
     fun hasPictureInPictureWindow(service: AccessibilityService): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return getPictureInPictureWindowBounds(service).isNotEmpty()
+    }
+
+    /**
+     * Pure geometry check for floating Picture-in-Picture / mini-player application windows
+     * (including OEM/MIUI/HyperOS PiP or freeform video overlays that may not always set
+     * `AccessibilityWindowInfo.isInPictureInPictureMode`).
+     *
+     * Accepts windows covering 3%..48% of the screen area with at least 120x120 px and not
+     * spanning nearly full width + full height.
+     */
+    fun isFloatingPipLikeWindow(
+        bounds: Rect,
+        screenWidth: Int,
+        screenHeight: Int
+    ): Boolean = isFloatingPipLikeWindow(
+        windowWidth = bounds.width(),
+        windowHeight = bounds.height(),
+        screenWidth = screenWidth,
+        screenHeight = screenHeight
+    )
+
+    fun isFloatingPipLikeWindow(
+        windowWidth: Int,
+        windowHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int
+    ): Boolean {
+        if (screenWidth <= 0 || screenHeight <= 0) return false
+        if (windowWidth < 120 || windowHeight < 120) return false
+        val screenArea = screenWidth.toLong() * screenHeight.toLong()
+        if (screenArea <= 0L) return false
+        val areaRatio = (windowWidth.toLong() * windowHeight.toLong()).toFloat() / screenArea.toFloat()
+        val widthRatio = windowWidth.toFloat() / screenWidth.toFloat()
+        val heightRatio = windowHeight.toFloat() / screenHeight.toFloat()
+        // Exclude full-screen apps, split-screen halves (>= 48% area), and thin banners/bars
+        return areaRatio in 0.03f..0.48f &&
+            widthRatio <= 0.80f &&
+            heightRatio <= 0.60f
+    }
+
+    /**
+     * Returns exact screen-space [Rect] bounds of all active Picture-in-Picture (and OEM
+     * floating PiP-sized) application windows so [com.paulfruitful.screenguard.capture.ScreenshotProcessor]
+     * can extract native-resolution 224x224 crops of the PiP video directly.
+     */
+    fun getPictureInPictureWindowBounds(service: AccessibilityService): List<Rect> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return emptyList()
         return try {
-            service.windows?.any { win ->
-                win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                    win.isInPictureInPictureMode
-            } == true
+            val windows = service.windows ?: return emptyList()
+            val dm = service.resources?.displayMetrics
+            val screenW = dm?.widthPixels ?: 0
+            val screenH = dm?.heightPixels ?: 0
+            val result = mutableListOf<Rect>()
+            for (win in windows) {
+                if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val r = Rect()
+                win.getBoundsInScreen(r)
+                if (r.width() < 80 || r.height() < 80) continue
+
+                val isExplicitPip = win.isInPictureInPictureMode
+                val isFloatingPip = !isExplicitPip &&
+                    screenW > 0 &&
+                    screenH > 0 &&
+                    isFloatingPipLikeWindow(r, screenW, screenH)
+
+                if (isExplicitPip || isFloatingPip) {
+                    // Skip our own app window if somehow floating
+                    val pkg = try {
+                        win.title?.toString()?.lowercase().orEmpty()
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (pkg.contains("screen guard")) continue
+                    result.add(r)
+                    if (result.size >= 3) break
+                }
+            }
+            result
         } catch (_: Exception) {
-            false
+            emptyList()
         }
     }
 
@@ -338,16 +411,22 @@ object ActiveWindowResolver {
         return try {
             val result = LinkedHashSet<String>()
             val windows = service.windows ?: return emptySet()
+            val dm = service.resources?.displayMetrics
+            val screenW = dm?.widthPixels ?: 0
+            val screenH = dm?.heightPixels ?: 0
             for (win in windows) {
-                if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                    win.isInPictureInPictureMode
-                ) {
+                if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val r = Rect()
+                win.getBoundsInScreen(r)
+                val isPip = win.isInPictureInPictureMode ||
+                    (screenW > 0 && screenH > 0 && isFloatingPipLikeWindow(r, screenW, screenH))
+                if (isPip) {
                     val pkg = try {
                         win.root?.packageName?.toString()?.trim()
                     } catch (_: Exception) {
                         null
                     }
-                    if (!pkg.isNullOrEmpty()) {
+                    if (!pkg.isNullOrEmpty() && pkg != SELF_PACKAGE && !isTransientSystemOverlay(pkg)) {
                         result.add(pkg)
                     }
                 }

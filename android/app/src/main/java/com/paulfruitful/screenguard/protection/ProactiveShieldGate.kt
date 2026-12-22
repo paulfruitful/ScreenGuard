@@ -91,18 +91,8 @@ object ProactiveShieldGate {
         packageName: String,
         nowElapsedMs: Long = SystemClock.elapsedRealtime()
     ): ProactiveShieldVerdict {
-        // 1. Deterministic explicit URL / adult account / explicit sexual caption ALWAYS casts.
-        if (fused.primaryModality == "CAPTION_URL_DOMAIN" ||
-            fused.primaryModality == "NLP_EXPLICIT_CAPTION" ||
-            result.modelVersion == ProtectionDecisionEngine.DETERMINISTIC_URL_MODEL_VERSION
-        ) {
-            return ProactiveShieldVerdict(
-                action = ProactiveShieldAction.CAST_SHIELD,
-                reason = "Deterministic adult domain, account, or explicit caption"
-            )
-        }
-
-        // 2. If fusion already suppressed/cleared the frame, never cast.
+        // 1. If fusion already suppressed/cleared the frame (including text/account/link-only
+        //    signals without visual corroboration), NEVER cast the shield.
         if (fused.dialogueOnlySuppressed ||
             !fused.shouldIntervene ||
             fused.finalCategory == ContentCategory.NON_EXPLICIT.name ||
@@ -114,7 +104,7 @@ object ProactiveShieldGate {
             )
         }
 
-        // 3. Do not immediately re-cast on a frame that the user/verifier just confirmed safe
+        // 2. Do not immediately re-cast on a frame that the user/verifier just confirmed safe
         // (unless dual-model explicit confidence is overwhelmingly high >= 0.90 on both stages).
         val overwhelmingDualExplicit =
             result.pornScore >= 0.90f && result.stage2Triggered && result.stage2NsfwScore >= 0.85f
@@ -128,7 +118,7 @@ object ProactiveShieldGate {
             )
         }
 
-        // 4. Preserve clothed pose multimodal detections (already gated by 3-frame confirmation).
+        // 3. Preserve clothed pose multimodal detections (already gated by 3-frame confirmation).
         if (fused.primaryModality == "POSE_MULTIMODAL") {
             return ProactiveShieldVerdict(
                 action = ProactiveShieldAction.CAST_SHIELD,
@@ -136,7 +126,7 @@ object ProactiveShieldGate {
             )
         }
 
-        // 5. Explicit animated hentai bypasses Stage 2 ResNet-50 (which is trained on real photos).
+        // 4. Explicit animated hentai bypasses Stage 2 ResNet-50 (which is trained on real photos).
         if (result.hentaiScore >= 0.58f) {
             return ProactiveShieldVerdict(
                 action = ProactiveShieldAction.CAST_SHIELD,
@@ -145,17 +135,21 @@ object ProactiveShieldGate {
         }
 
         val nlp = contextEvidence.nlpScore
+        val hasAdultAccountOrLinkBoost =
+            nlp.adultAccountOrLinkDetected ||
+                nlp.explicitPornDomainDetected ||
+                fused.corroboratingModalities.contains("ADULT_ACCOUNT_OR_LINK_BOOST")
         val hasExplicitOrSuggestiveText =
-            nlp.explicitPornDomainDetected ||
-                nlp.explicitSexualProb >= 0.45f ||
-                nlp.suggestivePromoProb >= 0.45f
+            hasAdultAccountOrLinkBoost ||
+                nlp.explicitSexualProb >= 0.50f ||
+                nlp.suggestivePromoProb >= 0.50f
 
-        // 6. Proactive flat/dark UI or cool non-human screen veto (unless dual-model explicit)
+        // 5. Proactive flat/dark UI or cool non-human screen veto (unless dual-model explicit)
         val heuristics = contextEvidence.safeHeuristics
         if (heuristics.executed &&
             heuristics.isConfirmedSafeUiOrCoolScene &&
-            !hasExplicitOrSuggestiveText &&
-            !(result.pornScore >= 0.85f && result.stage2Triggered && result.stage2NsfwScore >= 0.78f)
+            !(result.pornScore >= 0.85f && result.stage2Triggered && result.stage2NsfwScore >= 0.78f) &&
+            !(hasAdultAccountOrLinkBoost && result.pornScore >= 0.55f && result.stage2Triggered && result.stage2NsfwScore >= 0.50f)
         ) {
             return ProactiveShieldVerdict(
                 action = ProactiveShieldAction.SAFE_DO_NOT_CAST,
@@ -163,13 +157,13 @@ object ProactiveShieldGate {
             )
         }
 
-        // 7. Proactive text-dense UI / article / chat screen veto
+        // 6. Proactive text-dense UI / article / chat screen veto
         val isTextDenseSafeUi =
             contextEvidence.executed &&
                 contextEvidence.ocrBlockCount >= 5 &&
                 contextEvidence.ocrCharCount >= 55 &&
-                !hasExplicitOrSuggestiveText &&
-                !(result.pornScore >= 0.82f && result.stage2Triggered && result.stage2NsfwScore >= 0.75f)
+                !(result.pornScore >= 0.82f && result.stage2Triggered && result.stage2NsfwScore >= 0.75f) &&
+                !(hasAdultAccountOrLinkBoost && result.pornScore >= 0.60f && result.stage2Triggered && result.stage2NsfwScore >= 0.55f)
         if (isTextDenseSafeUi) {
             return ProactiveShieldVerdict(
                 action = ProactiveShieldAction.SAFE_DO_NOT_CAST,
@@ -177,23 +171,27 @@ object ProactiveShieldGate {
             )
         }
 
-        // 8. Proactive Dual-Model Disagreement Guard (eliminates single-model MobileNetV2 hallucinations):
-        // When Stage 2 (Yahoo OpenNSFW ResNet-50) strongly says SFW (< 0.25) and there is no
-        // strong clothed-sexy or adult text corroboration, do NOT cast the shield!
-        if (result.stage2Triggered && !hasExplicitOrSuggestiveText) {
-            val stage2StronglySafe = result.stage2NsfwScore < 0.25f
-            val stage2ModeratelySafe = result.stage2NsfwScore < 0.42f
-            val strongClothedSexy = result.sexyScore >= 0.78f
+        // 7. Proactive Dual-Model Disagreement Guard (eliminates single-model MobileNetV2 hallucinations):
+        // When Stage 2 (Yahoo OpenNSFW ResNet-50) strongly says SFW (< 0.32) and there is no
+        // strong clothed-sexy or adult-account/link + visual corroboration, do NOT cast the shield!
+        if (result.stage2Triggered) {
+            val stage2StronglySafe = result.stage2NsfwScore < 0.32f
+            val stage2ModeratelySafe = result.stage2NsfwScore < 0.48f
+            val strongClothedSexy = result.sexyScore >= 0.84f ||
+                (hasExplicitOrSuggestiveText && result.sexyScore >= 0.55f)
 
-            if (stage2StronglySafe && !strongClothedSexy) {
+            if (stage2StronglySafe && !strongClothedSexy &&
+                !(hasAdultAccountOrLinkBoost && (result.pornScore >= 0.55f || result.sexyScore >= 0.42f))
+            ) {
                 return ProactiveShieldVerdict(
                     action = ProactiveShieldAction.SAFE_DO_NOT_CAST,
-                    reason = "Stage 2 ResNet-50 confirmed SFW (s2=${"%.2f".format(result.stage2NsfwScore)}) without strong clothed/text signal"
+                    reason = "Stage 2 ResNet-50 confirmed SFW (s2=${"%.2f".format(result.stage2NsfwScore)}) without strong clothed/corroborated signal"
                 )
             }
             if (stage2ModeratelySafe &&
-                result.pornScore < 0.74f &&
-                result.sexyScore < 0.78f &&
+                !hasAdultAccountOrLinkBoost &&
+                result.pornScore < 0.82f &&
+                result.sexyScore < 0.84f &&
                 fused.finalCategory != ContentCategory.EXPLICIT.name
             ) {
                 return ProactiveShieldVerdict(

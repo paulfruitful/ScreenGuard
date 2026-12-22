@@ -1,6 +1,7 @@
 package com.paulfruitful.screenguard.capture
 
 import android.accessibilityservice.AccessibilityService
+import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.view.Display
@@ -56,7 +57,8 @@ object AccessibilityScreenshotCapturer {
         packageName: String,
         preferWindowCapture: Boolean,
         holdInMemoryPreview: Boolean,
-        bypassCooldownForDiagnostic: Boolean = false
+        bypassCooldownForDiagnostic: Boolean = false,
+        pipWindowBounds: List<Rect> = emptyList()
     ): ProcessedScreenshotOutcome {
         if (service == null) {
             BufferReleaseTracker.recordCaptureFailure("NONE", "SERVICE_DISCONNECTED")
@@ -228,7 +230,8 @@ object AccessibilityScreenshotCapturer {
                     captureMethod = displayMethod,
                     packageName = packageName,
                     windowId = windowId,
-                    holdInMemoryPreview = holdInMemoryPreview
+                    holdInMemoryPreview = holdInMemoryPreview,
+                    pipWindowBounds = pipWindowBounds
                 )
                 LocalStorage.recordAutomaticCompatibilityOutcome(
                     packageName = packageName,

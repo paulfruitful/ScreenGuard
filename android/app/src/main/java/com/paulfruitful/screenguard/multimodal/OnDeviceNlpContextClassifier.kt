@@ -11,6 +11,8 @@ data class NlpContextScore(
     val suggestivePromoProb: Float = 0f,
     val explicitSexualProb: Float = 0f,
     val explicitPornDomainDetected: Boolean = false,
+    val adultAccountOrLinkDetected: Boolean = false,
+    val adultAccountOrLinkBoost: Float = 0f,
     val dominantClass: String = "NEUTRAL", // NON_SEXUAL | SUGGESTIVE_PROMO | EXPLICIT_SEXUAL | NEUTRAL
     val matchedContextTags: List<String> = emptyList()
 )
@@ -274,15 +276,23 @@ object OnDeviceNlpContextClassifier {
             }
         }
 
-        // Check known adult social handles, priority X accounts/keywords, explicit hashtags (#nsfw), and adult studios
+        // Check known adult social handles, priority X accounts/keywords, explicit hashtags (#nsfw), and adult studios.
+        // Adult account names and links act as a calibrated SCORE BOOSTER for visual likelihood in
+        // MultimodalFusionEngine — they never cast the shield on their own over non-sexual visuals.
         val directoryMatch = AdultAccountDirectory.inspect(rawText, isSocialApp = true)
         if (directoryMatch.shouldBlockImmediately) {
             matched.addAll(directoryMatch.matchedTags)
         }
-        val isDeterministicAdultSource = isPornDomain || directoryMatch.shouldBlockImmediately
+        val adultAccountOrLinkDetected = isPornDomain || directoryMatch.shouldBlockImmediately
+        val adultAccountOrLinkBoost = when {
+            isPornDomain || directoryMatch.matchedAdultAccount || directoryMatch.matchedAdultBrand -> 0.22f
+            directoryMatch.matchedExplicitHashtag || directoryMatch.matchedPriorityKeyword -> 0.14f
+            else -> 0f
+        }
 
         var explicitLogit = when {
-            isDeterministicAdultSource -> 4.2f
+            isPornDomain || directoryMatch.matchedAdultAccount || directoryMatch.matchedAdultBrand -> 2.4f
+            directoryMatch.matchedExplicitHashtag || directoryMatch.matchedPriorityKeyword -> 1.4f
             else -> -1.4f
         }
         var suggestiveLogit = -1.1f
@@ -321,7 +331,7 @@ object OnDeviceNlpContextClassifier {
         val pExp = (eExp / sum).coerceIn(0f, 1f)
 
         val dominant = when {
-            isDeterministicAdultSource || pExp >= 0.60f -> "EXPLICIT_SEXUAL"
+            adultAccountOrLinkDetected || pExp >= 0.60f -> "EXPLICIT_SEXUAL"
             pSug >= 0.52f -> "SUGGESTIVE_PROMO"
             pSafe >= 0.65f && matched.any { it.startsWith("safe:") } -> "NON_SEXUAL"
             else -> "NEUTRAL"
@@ -331,7 +341,9 @@ object OnDeviceNlpContextClassifier {
             nonSexualContextProb = pSafe,
             suggestivePromoProb = pSug,
             explicitSexualProb = pExp,
-            explicitPornDomainDetected = isDeterministicAdultSource,
+            explicitPornDomainDetected = isPornDomain,
+            adultAccountOrLinkDetected = adultAccountOrLinkDetected,
+            adultAccountOrLinkBoost = adultAccountOrLinkBoost,
             dominantClass = dominant,
             matchedContextTags = matched.distinct()
         )

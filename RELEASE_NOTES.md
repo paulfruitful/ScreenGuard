@@ -1,30 +1,35 @@
-# Screen Guard v1.6.10 — Release Notes
+# Screen Guard v1.7.0 — Release Notes
 
 **Browse Safe. Live Free.**  
-*Release Date: December 20, 2026 | Platform: Android 11–17 (32-bit & 64-bit ARM)*
+*Release Date: December 22, 2026 | Platform: Android 11–17 (32-bit & 64-bit ARM)*
 
 ---
 
 ## Overview
 
-Screen Guard v1.6.10 casts the opaque Accessibility Connect shield across every app—hiding it **only** while you are inside Android Settings—and blocks Picture-in-Picture (PiP) explicit playback until Accessibility is back on.
+Screen Guard v1.7.0 adds dedicated Picture-in-Picture (PiP) native-resolution video cropping and detection, converts adult account names and links into calibrated visual likelihood score boosters (instead of casting the shield over text alone), and tightens dual-model visual precision to dramatically reduce false positives on non-sexual content.
 
 ---
 
-## What's New in v1.6.10
+## What's New in v1.7.0
 
-### Settings-Only Reconnect Shield Across Every App
-- **Live Foreground Settings Detection:** Added `ForegroundSettingsDetector` (`PACKAGE_USAGE_STATS`) and `ProtectionRecoveryService`, which runs only while Accessibility or Display Over Other Apps is disconnected and polls every `400 ms`.
-- **Zero Free-Roam Window:** When Usage Access is granted, the opaque full-screen Accessibility Connect overlay hides only while you are on the Android Settings page (or Screen Guard), and immediately casts across every other app (browsers, social apps, launchers, video players) until Accessibility is restored.
-- **Setup Checklist Integration:** Added a one-tap **Settings-Only Exception (Usage Access)** step in the Setup Checklist.
+### Picture-in-Picture (PiP) Porn Detection
+- **Exact PiP Window Detection:** `ActiveWindowResolver` now locates exact screen bounds for both standard Android PiP windows (`isInPictureInPictureMode`) and OEM/MIUI floating PiP-sized application windows.
+- **Native-Resolution PiP Cropping:** `ScreenshotProcessor` extracts native-resolution `224x224` crops of active PiP windows and evaluates them directly through Stage 1 (MobileNetV2) + Stage 2 (OpenNSFW ResNet-50), preventing small corner PiP videos from being diluted by the surrounding home screen or app UI.
+- **PiP-Aware Verification & Hashing:** Launcher/home-screen dark wallpaper and app icon grids no longer skip or falsely veto explicit PiP videos, and PiP crops are included in perceptual frame hashing so live PiP playback over a static screen is always scanned.
 
-### Picture-in-Picture (PiP) Blocking Until Accessibility Reconnects
-- **Disconnected PiP & Media Blocking:** Added `PipAndMediaBlocker` to steal media audio focus (`AUDIOFOCUS_GAIN`), dispatch `KEYCODE_MEDIA_PAUSE`, and terminate candidate background browser/social processes while Accessibility is disconnected—coupled with the opaque full-screen overlay over non-Settings apps until Accessibility is back on.
-- **Connected PiP Full-Display Scanning:** When a Picture-in-Picture window is active while Accessibility is connected, Screen Guard forces full-display screenshot capture (`DEFAULT_DISPLAY`) even over the home launcher or Screen Guard so PiP explicit content is detected and shut down immediately.
+### Adult Account Names & Links as Score Boosters
+- **No Text-Only Shield Casts:** Removed instant text-only shield triggers when merely seeing an adult account handle, name, or link on a non-sexual screen.
+- **Visual Likelihood Boosting:** Adult account names, handles, brands, and adult links now act as calibrated score boosters (`+0.14` to `+0.22`) in `MultimodalFusionEngine` that increase the likelihood score when visual evidence is sexual or suggestive.
+
+### Reduced False Positives on Non-Sexual Content
+- **Stronger Dual-Model Corroboration:** Tightened Stage 2 (OpenNSFW ResNet-50) corroboration on native ROI crops, taxonomy resolution, and `ProactiveShieldGate` so single-model hallucinations on everyday photos, clothing, fitness, or UI screens do not cast the shield.
+- **Stale Text Expiry:** Added a 4-second TTL and tighter scroll trimming in `ScreenTextContextAnalyzer` so scrolled-past adult handles or links never bleed onto subsequent non-sexual posts.
+- **Higher Precision Floors:** Raised category intervention thresholds (`nudity`, `sexualActivity`, and `suggestive`) while preserving fast dual-model detection on genuine explicit content.
 
 ---
 
 ## Privacy Guarantee
 
-- **100% On-Device Processing:** All detection, foreground Settings checks, PiP blocking, and accountability enforcement stay strictly on your device.
+- **100% On-Device Processing:** All visual classification, PiP cropping, OCR/NLP score boosting, and shield decisions run strictly on your device.
 - **Zero External Uploads:** No screenshots, audio, browsing history, or secrets are ever uploaded.

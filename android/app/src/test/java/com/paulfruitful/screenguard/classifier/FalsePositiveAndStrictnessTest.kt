@@ -112,7 +112,9 @@ class FalsePositiveAndStrictnessTest {
         for ((sample, expected) in slangBatch) {
             assertEquals("Expected $expected for '$sample'", expected, OnDeviceNlpContextClassifier.classify(sample).dominantClass)
         }
-        assertTrue(OnDeviceNlpContextClassifier.classify("Follow @shmoods").explicitPornDomainDetected)
+        val shmoodNlp = OnDeviceNlpContextClassifier.classify("Follow @shmoods")
+        assertTrue(shmoodNlp.adultAccountOrLinkDetected)
+        assertTrue(shmoodNlp.adultAccountOrLinkBoost >= 0.20f)
         assertTrue(OnDeviceNlpContextClassifier.classify("Video #nsfw").dominantClass == "EXPLICIT_SEXUAL")
     }
 
@@ -268,33 +270,83 @@ class FalsePositiveAndStrictnessTest {
     }
 
     @Test
-    fun explicitPornDomain_blocksImmediatelyOnFrame1() {
-        val visual = VisualEvidence(
+    fun adultAccountOrLink_neverCastsShieldAlone_butBoostsSexualVisualLikelihood() {
+        // 1. Seeing an adult link or adult account name on a SAFE visual screen must NOT cast the shield
+        val safeVisual = VisualEvidence(
             predictedCategory = ContentCategory.NON_EXPLICIT.name,
-            confidence = 0.90f,
-            neutralScore = 0.90f
+            confidence = 0.92f,
+            neutralScore = 0.92f,
+            pornScore = 0.02f,
+            sexyScore = 0.03f,
+            stage2Triggered = true,
+            stage2NsfwScore = 0.04f
         )
-        val fused = fuse(visual, "https://pornhub.com medical anatomy health")
-        assertTrue(fused.shouldIntervene)
-        assertEquals("CAPTION_URL_DOMAIN", fused.primaryModality)
+        val fusedLinkOnSafe = fuse(safeVisual, "https://pornhub.com mentioned in a chat thread")
+        assertFalse("Adult link alone over safe visual must NOT cast shield", fusedLinkOnSafe.shouldIntervene)
+        assertTrue(fusedLinkOnSafe.dialogueOnlySuppressed)
 
-        val engine = ProtectionDecisionEngine()
-        val decision = engine.evaluate(
-            result = ClassificationResult(
-                scores = emptyMap(),
-                predictedCategory = ContentCategory.EXPLICIT.name,
-                confidence = 0.99f,
-                isExplicit = true,
-                processingDurationMs = 5L,
-                modelVersion = ProtectionDecisionEngine.DETERMINISTIC_URL_MODEL_VERSION,
-                successful = true
-            ),
-            packageName = "com.android.chrome",
-            protectionEnabled = true,
-            isExcludedPackage = false,
-            policy = strictPolicy()
+        val fusedAccountOnSafe = fuse(safeVisual, "Follow @shmoodnasty on X")
+        assertFalse("Adult account name alone over safe visual must NOT cast shield", fusedAccountOnSafe.shouldIntervene)
+        assertTrue(fusedAccountOnSafe.dialogueOnlySuppressed)
+
+        // 2. Same adult account/link over a BORDERLINE sexual/suggestive visual frame DOES boost
+        //    the likelihood score above threshold and corroborates intervention!
+        val borderlineSexualVisual = VisualEvidence(
+            predictedCategory = ContentCategory.UNCERTAIN.name,
+            confidence = 0.56f,
+            pornScore = 0.52f,
+            sexyScore = 0.24f,
+            neutralScore = 0.22f,
+            stage2Triggered = true,
+            stage2NsfwScore = 0.54f
         )
-        assertTrue("Deterministic porn URL blocks immediately on frame 1", decision.shouldShowOverlay)
+        val withoutBooster = fuse(borderlineSexualVisual, "Hello everyone")
+        assertFalse("Borderline UNCERTAIN frame without booster stays unblocked", withoutBooster.shouldIntervene)
+
+        val withAccountBooster = fuse(borderlineSexualVisual, "Posted by @shmoodnasty")
+        assertTrue("Adult account name must boost borderline sexual visual above threshold", withAccountBooster.shouldIntervene)
+        assertEquals(ContentCategory.EXPLICIT.name, withAccountBooster.finalCategory)
+        assertTrue(withAccountBooster.corroboratingModalities.contains("ADULT_ACCOUNT_OR_LINK_BOOST"))
+        assertTrue(withAccountBooster.finalConfidence >= 0.72f)
+
+        val withLinkBooster = fuse(borderlineSexualVisual, "Watch at https://pornhub.com/view")
+        assertTrue("Adult link must boost borderline sexual visual above threshold", withLinkBooster.shouldIntervene)
+        assertTrue(withLinkBooster.corroboratingModalities.contains("ADULT_ACCOUNT_OR_LINK_BOOST"))
+    }
+
+    @Test
+    fun pipWindowGeometry_detectsCornerPipAndRejectsFullscreenOrTinyBars() {
+        val screenW = 1080
+        val screenH = 2400
+        // Top-right Picture-in-Picture video window (415x720, matches real MIUI/Android PiP overlay)
+        assertTrue(
+            "Top-right PiP window must be detected",
+            ActiveWindowResolver.isFloatingPipLikeWindow(415, 720, screenW, screenH)
+        )
+
+        // Bottom-left landscape PiP video window (596x350)
+        assertTrue(
+            "Bottom-left landscape PiP window must be detected",
+            ActiveWindowResolver.isFloatingPipLikeWindow(596, 350, screenW, screenH)
+        )
+
+        // Full-screen app window -> must NOT be treated as PiP
+        assertFalse(
+            "Full-screen app must not be treated as PiP",
+            ActiveWindowResolver.isFloatingPipLikeWindow(1080, 2400, screenW, screenH)
+        )
+
+        // Split-screen half -> must NOT be treated as PiP
+        assertFalse(
+            "Full-width split-screen window must not be treated as PiP",
+            ActiveWindowResolver.isFloatingPipLikeWindow(1080, 1200, screenW, screenH)
+        )
+
+        // Tiny status/pill bar -> must NOT be treated as PiP
+        assertFalse(
+            "Tiny status pill must not be treated as PiP",
+            ActiveWindowResolver.isFloatingPipLikeWindow(280, 80, screenW, screenH)
+        )
     }
 
     @Test
@@ -436,14 +488,14 @@ class FalsePositiveAndStrictnessTest {
             engine.evaluate(trapFrame, "com.twitter.android", true, false, policy).shouldShowOverlay
         )
 
-        // 2. Clothed suggestive squat (moderate ~0.70 confidence) confirms in 3 frames (~2.1s)
+        // 2. Clothed suggestive squat (moderate ~0.74 confidence) confirms in 3 frames (~2.1s)
         val squatEngine = ProtectionDecisionEngine()
         val squatFrame = ClassificationResult(
-            scores = mapOf("sexy" to 0.70f),
+            scores = mapOf("sexy" to 0.74f),
             predictedCategory = ContentCategory.SUGGESTIVE.name,
-            confidence = 0.70f,
-            sexyScore = 0.70f,
-            suggestiveScore = 0.70f,
+            confidence = 0.74f,
+            sexyScore = 0.74f,
+            suggestiveScore = 0.74f,
             processingDurationMs = 20L,
             modelVersion = "test",
             successful = true
@@ -789,7 +841,7 @@ class FalsePositiveAndStrictnessTest {
             pornScore = 0.68f,
             confidence = 0.68f,
             sexyScore = 0.20f,
-            stage2NsfwScore = 0.34f
+            stage2NsfwScore = 0.36f
         )
         val borderlineFused = fuse(
             VisualEvidence(
@@ -799,7 +851,7 @@ class FalsePositiveAndStrictnessTest {
                 nudityScore = 0.68f,
                 sexyScore = 0.20f,
                 stage2Triggered = true,
-                stage2NsfwScore = 0.34f
+                stage2NsfwScore = 0.36f
             ),
             ""
         )
@@ -811,6 +863,34 @@ class FalsePositiveAndStrictnessTest {
             nowElapsedMs = 10_000L
         )
         assertEquals(ProactiveShieldAction.HOLD_AND_VERIFY, verdictBorderline.action)
+
+        // 2b. Single-model Stage 1 false positive with Stage 2 SFW (s2=0.28) -> SAFE_DO_NOT_CAST
+        val stage1FalsePositive = stage1Hallucination.copy(
+            pornScore = 0.76f,
+            confidence = 0.76f,
+            sexyScore = 0.12f,
+            stage2NsfwScore = 0.28f
+        )
+        val fpFused = fuse(
+            VisualEvidence(
+                predictedCategory = ContentCategory.NUDITY.name,
+                confidence = 0.76f,
+                pornScore = 0.76f,
+                nudityScore = 0.76f,
+                sexyScore = 0.12f,
+                stage2Triggered = true,
+                stage2NsfwScore = 0.28f
+            ),
+            ""
+        )
+        val verdictFp = ProactiveShieldGate.evaluatePreCast(
+            result = stage1FalsePositive,
+            fused = fpFused,
+            contextEvidence = ContextVerificationEvidence(executed = true),
+            packageName = pkg,
+            nowElapsedMs = 10_000L
+        )
+        assertEquals(ProactiveShieldAction.SAFE_DO_NOT_CAST, verdictFp.action)
 
         // 3. Text-dense chat/article screen veto in MultimodalFusionEngine
         val textDenseCtx = ContextVerificationEvidence(

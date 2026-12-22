@@ -82,6 +82,8 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
     private var screenStateReceiverRegistered = false
     private var adaptiveWatchdogJob: Job? = null
     private var behindProtectionVerifyJob: Job? = null
+    @Volatile
+    private var lastKnownHasPipWindow: Boolean = false
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -437,53 +439,32 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         if (!prefs.protectionEnabled) return
         if (ProtectionCoordinator.isOverlayVisible()) return
         val activePkg = currentForegroundPackage
-        if (activePkg.isBlank() ||
-            activePkg == "None" ||
-            activePkg == SELF_PACKAGE ||
-            ActiveWindowResolver.isLauncherPackage(activePkg)
+        val isWindowsChanged = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        val allowForPip = lastKnownHasPipWindow || isWindowsChanged
+        if (activePkg.isBlank() || activePkg == "None") return
+        if (!allowForPip &&
+            (activePkg == SELF_PACKAGE ||
+                ActiveWindowResolver.isLauncherPackage(activePkg) ||
+                isPackageExcluded(prefs, activePkg))
         ) return
-        if (isPackageExcluded(prefs, activePkg)) return
 
-        // SPLIT-SECOND FAST-PATH (< 50 ms):
-        // 1. On incoming inline event text (social apps + user-added custom blocked pages across all apps)
-        if (freshInlineText.isNotBlank()) {
-            val isSocial = activePkg in AdultAccountDirectory.SOCIAL_PACKAGES
-            val fastMatch = AdultAccountDirectory.inspect(freshInlineText, isSocialApp = isSocial)
-            if (fastMatch.shouldBlockImmediately) {
-                triggerSplitSecondAccountBlock(activePkg, currentForegroundAppLabel, currentWindowId, fastMatch.matchedTags)
-                return
-            }
-        }
-
-        // 2. On app switch / sliding back from Recents: Android's resume event often carries only
-        //    the app title ("X") in inline text, so immediately inspect the resumed window's visible
-        //    nodes on the background worker (at 35ms and 260ms) to keep instant blacklist blocking!
-        if (isAppChanged) {
-            val appLabelSnapshot = currentForegroundAppLabel
-            val winIdSnapshot = currentWindowId
-            val isSocial = activePkg in AdultAccountDirectory.SOCIAL_PACKAGES
+        // Adult account names, handles, and links are NEVER used to cast the shield on their own;
+        // instead they are ingested via ScreenTextContextAnalyzer and act as a calibrated score
+        // booster in MultimodalFusionEngine when visual evidence is sexual or suggestive.
+        if (isAppChanged && !ActiveWindowResolver.isLauncherPackage(activePkg) && activePkg != SELF_PACKAGE) {
             serviceScope.launch {
-                for (waitMs in longArrayOf(35L, 240L)) {
-                    delay(waitMs)
-                    if (currentForegroundPackage != activePkg || ProtectionCoordinator.isOverlayVisible()) break
-                    val visibleText = ScreenTextContextAnalyzer.extractVisibleWindowTextQuick(
-                        service = this@ScreenGuardAccessibilityService,
-                        targetPackageName = activePkg
-                    )
-                    if (visibleText.isBlank()) continue
-                    val resumedMatch = AdultAccountDirectory.inspect(visibleText, isSocialApp = isSocial)
-                    val resumedSig = ScreenTextContextAnalyzer.scoreText(visibleText.lowercase(), false, 1L)
-                    if (resumedMatch.shouldBlockImmediately ||
-                        (resumedSig.isExplicitPornDomain && !resumedSig.isBenignEducationalOrDialogue)
-                    ) {
-                        val tags = if (resumedMatch.matchedTags.isNotEmpty()) {
-                            resumedMatch.matchedTags
-                        } else {
-                            resumedSig.matchedIndicators
+                try {
+                    delay(45L)
+                    if (currentForegroundPackage == activePkg && !ProtectionCoordinator.isOverlayVisible()) {
+                        val visibleText = ScreenTextContextAnalyzer.extractVisibleWindowTextQuick(
+                            service = this@ScreenGuardAccessibilityService,
+                            targetPackageName = activePkg
+                        )
+                        if (visibleText.isNotBlank()) {
+                            ScreenTextContextAnalyzer.ingestVisibleWindowText(activePkg, visibleText)
                         }
-                        triggerSplitSecondAccountBlock(activePkg, appLabelSnapshot, winIdSnapshot, tags)
-                        break
                     }
+                } catch (_: Exception) {
                 }
             }
         }
@@ -504,41 +485,6 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                 isAppSwitch = isAppChanged
             )
         )
-    }
-
-    private fun triggerSplitSecondAccountBlock(
-        activePkg: String,
-        appLabelSnapshot: String,
-        winIdSnapshot: Int,
-        matchedTags: List<String>
-    ) {
-        serviceScope.launch {
-            if (!ProtectionCoordinator.isOverlayVisible()) {
-                val instantResult = ClassificationResult(
-                    scores = mapOf("EXPLICIT" to 0.99f),
-                    predictedCategory = ContentCategory.EXPLICIT.name,
-                    confidence = 0.99f,
-                    pornScore = 0.99f,
-                    explicitScore = 0.99f,
-                    isExplicit = true,
-                    confirmedIntervention = true,
-                    processingDurationMs = 1L,
-                    modelVersion = ProtectionDecisionEngine.DETERMINISTIC_URL_MODEL_VERSION,
-                    successful = true,
-                    packageName = activePkg,
-                    windowId = winIdSnapshot
-                )
-                android.util.Log.i(
-                    "SG_PIPELINE",
-                    "SPLIT_SECOND_BLOCK pkg=$activePkg tags=${matchedTags.joinToString(",")}"
-                )
-                ProtectionCoordinator.onClassificationResult(
-                    context = applicationContext,
-                    result = instantResult,
-                    appLabel = appLabelSnapshot
-                )
-            }
-        }
     }
 
     /**
@@ -620,9 +566,16 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
             )
         }
 
-        val hasPipWindow = ActiveWindowResolver.hasPictureInPictureWindow(this)
+        val pipWindowBounds = ActiveWindowResolver.getPictureInPictureWindowBounds(this)
+        val hasPipWindow = pipWindowBounds.isNotEmpty()
+        lastKnownHasPipWindow = hasPipWindow
+        val pipPackages = if (hasPipWindow) {
+            ActiveWindowResolver.getPictureInPicturePackageNames(this)
+        } else {
+            emptySet()
+        }
         if (hasPipWindow) {
-            for (pipPkg in ActiveWindowResolver.getPictureInPicturePackageNames(this)) {
+            for (pipPkg in pipPackages) {
                 PipAndMediaBlocker.recordRecentApp(pipPkg)
             }
         }
@@ -645,45 +598,34 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
             )
         }
 
-        // Launch non-blocking background text analysis concurrently so slow AccessibilityNodeInfo
-        // trees in video players NEVER delay screenshot capture!
-        val activePkgForText = currentForegroundPackage
-        serviceScope.launch {
-            try {
-                val sig = ScreenTextContextAnalyzer.analyzeActiveApplicationWindow(
-                    service = this@ScreenGuardAccessibilityService,
-                    targetPackageName = activePkgForText
-                )
-                if (sig.isExplicitPornDomain &&
-                    !sig.isBenignEducationalOrDialogue &&
-                    !ProtectionCoordinator.isOverlayVisible()
-                ) {
-                    val instantResult = ClassificationResult(
-                        scores = mapOf("EXPLICIT" to 0.96f, "porn" to 0.96f),
-                        predictedCategory = ContentCategory.EXPLICIT.name,
-                        confidence = 0.96f,
-                        processingDurationMs = sig.scanDurationMs.coerceAtLeast(1L),
-                        modelVersion = "multimodal-domain-fastpath",
-                        successful = true,
-                        isExplicit = true,
-                        explicitScore = 0.96f,
-                        pornScore = 0.96f,
-                        safeScore = 0.04f,
-                        consecutiveDetections = 1,
-                        confirmedIntervention = true,
-                        temporalState = "CONFIRMED_DETECTION",
-                        smoothedExplicitScore = 0.96f,
-                        packageName = activePkgForText,
-                        windowId = currentWindowId
-                    )
-                    ProtectionCoordinator.onClassificationResult(
-                        context = applicationContext,
-                        result = instantResult,
-                        appLabel = currentForegroundAppLabel
-                    )
-                }
-            } catch (_: Exception) {
-            }
+        if (!bypassSelfExclusion && !hasPipWindow && ActiveWindowResolver.isLauncherPackage(currentForegroundPackage)) {
+            return ProcessedScreenshotOutcome(
+                succeeded = false,
+                originalWidth = 0,
+                originalHeight = 0,
+                processedWidth = 0,
+                processedHeight = 0,
+                captureDurationMs = 0L,
+                processingDurationMs = 0L,
+                captureMethod = "LAUNCHER_SKIP",
+                packageName = currentForegroundPackage,
+                windowId = currentWindowId,
+                errorCode = "LAUNCHER_SKIPPED",
+                classificationResult = null,
+                debugPreviewBase64 = null
+            )
+        }
+
+        // Attribute PiP scans over the launcher, self, or an excluded app to the PiP package
+        // (or "pip_overlay") so ProtectionCoordinator never skips PiP porn as excluded.
+        val effectiveCapturePackage = if (hasPipWindow &&
+            (currentForegroundPackage == SELF_PACKAGE ||
+                ActiveWindowResolver.isLauncherPackage(currentForegroundPackage) ||
+                isPackageExcluded(prefs, currentForegroundPackage))
+        ) {
+            pipPackages.firstOrNull() ?: "pip_overlay"
+        } else {
+            currentForegroundPackage
         }
 
         val captureStartNs = PipelineTelemetry.nowNs()
@@ -707,10 +649,11 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         val outcome = AccessibilityScreenshotCapturer.captureAndProcess(
             service = this,
             windowId = currentWindowId,
-            packageName = currentForegroundPackage,
+            packageName = effectiveCapturePackage,
             preferWindowCapture = if (hasPipWindow) false else prefs.preferWindowCapture,
             holdInMemoryPreview = holdInMemoryPreview,
-            bypassCooldownForDiagnostic = bypassSelfExclusion
+            bypassCooldownForDiagnostic = bypassSelfExclusion,
+            pipWindowBounds = pipWindowBounds
         )
 
         handlePipelineOutcome(outcome, originEventAtNs, eventToCaptureStartMs)
@@ -1109,6 +1052,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                     val hasPipWindow = ActiveWindowResolver.hasPictureInPictureWindow(
                         this@ScreenGuardAccessibilityService
                     )
+                    lastKnownHasPipWindow = hasPipWindow
                     if (!hasPipWindow &&
                         (currentForegroundPackage.isBlank() ||
                             currentForegroundPackage == "None" ||
@@ -1142,7 +1086,10 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                         }
                     } else if (!hasPipWindow) {
                         val pkg = currentForegroundPackage
-                        if (pkg == SELF_PACKAGE || isPackageExcluded(prefs, pkg)) continue
+                        if (pkg == SELF_PACKAGE ||
+                            ActiveWindowResolver.isLauncherPackage(pkg) ||
+                            isPackageExcluded(prefs, pkg)
+                        ) continue
                     }
 
                     frameScheduler.request(
@@ -1185,7 +1132,8 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                     return@launch
                 }
 
-                // Layer 1: Live Accessibility text/URL/adult-account check behind the overlay
+                // Layer 1: Collect live underlying window text as a contextual score booster
+                // (never locks the shield solely on an adult account name or link without visual evidence).
                 val visibleText = try {
                     ScreenTextContextAnalyzer.extractVisibleWindowTextQuick(
                         service = this@ScreenGuardAccessibilityService,
@@ -1194,22 +1142,9 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {
                     ""
                 }
-                val isSocial = targetPkg in AdultAccountDirectory.SOCIAL_PACKAGES
-                val accountMatch = if (visibleText.isNotBlank()) {
-                    AdultAccountDirectory.inspect(visibleText, isSocialApp = isSocial)
-                } else null
                 val textSig = if (visibleText.isNotBlank()) {
                     ScreenTextContextAnalyzer.scoreText(visibleText.lowercase(), false, 1L)
                 } else null
-
-                if (accountMatch?.shouldBlockImmediately == true ||
-                    (textSig?.isExplicitPornDomain == true && !textSig.isBenignEducationalOrDialogue)
-                ) {
-                    ProtectionCoordinator.onManualSafetyRecheckStillUnsafe(
-                        "Adult link/account still detected — Shield kept"
-                    )
-                    return@launch
-                }
 
                 // Layer 2: Android 14+ per-window hardware capture behind overlay (zero alpha flash)
                 val effectiveWinId = if (targetWinId >= 0) {
@@ -1351,7 +1286,8 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                 val prefs = LocalStorage.getPreferences(applicationContext)
                 if (!prefs.protectionEnabled) break
 
-                // Layer 1: Inspect live underlying window text/URL/account context behind overlay
+                // Layer 1: Collect live underlying window text as a contextual score booster
+                // (never keeps the shield locked solely on an adult account name or link).
                 val visibleText = try {
                     ScreenTextContextAnalyzer.extractVisibleWindowTextQuick(
                         service = this@ScreenGuardAccessibilityService,
@@ -1360,40 +1296,10 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                 } catch (_: Exception) {
                     ""
                 }
-                val isSocial = targetPkg in AdultAccountDirectory.SOCIAL_PACKAGES
-                val accountMatch = if (visibleText.isNotBlank()) {
-                    AdultAccountDirectory.inspect(visibleText, isSocialApp = isSocial)
-                } else {
-                    null
-                }
                 val textSig = if (visibleText.isNotBlank()) {
                     ScreenTextContextAnalyzer.scoreText(visibleText.lowercase(), false, 1L)
                 } else {
                     null
-                }
-
-                if (accountMatch?.shouldBlockImmediately == true ||
-                    (textSig?.isExplicitPornDomain == true && !textSig.isBenignEducationalOrDialogue)
-                ) {
-                    ProtectionCoordinator.onClassificationResult(
-                        context = applicationContext,
-                        result = ClassificationResult(
-                            scores = mapOf("EXPLICIT" to 0.99f),
-                            predictedCategory = ContentCategory.EXPLICIT.name,
-                            confidence = 0.99f,
-                            pornScore = 0.99f,
-                            explicitScore = 0.99f,
-                            isExplicit = true,
-                            confirmedIntervention = true,
-                            processingDurationMs = 1L,
-                            modelVersion = ProtectionDecisionEngine.DETERMINISTIC_URL_MODEL_VERSION,
-                            successful = true,
-                            packageName = targetPkg,
-                            windowId = targetWinId
-                        ),
-                        appLabel = currentForegroundAppLabel
-                    )
-                    continue
                 }
 
                 // Layer 2: Android 14+ per-window capture behind the overlay (zero alpha flash)

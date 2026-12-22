@@ -66,7 +66,8 @@ object ScreenshotProcessor {
         captureMethod: String,
         packageName: String,
         windowId: Int,
-        holdInMemoryPreview: Boolean
+        holdInMemoryPreview: Boolean,
+        pipWindowBounds: List<Rect> = emptyList()
     ): ProcessedScreenshotOutcome = withContext(Dispatchers.Default) {
         val captureEndNs = SystemClock.elapsedRealtimeNanos()
         val captureDurationMs = max(
@@ -83,6 +84,7 @@ object ScreenshotProcessor {
         var softwareClassifierBitmap: Bitmap? = null
         var centerFeedCropBitmap: Bitmap? = null
         var actionFeedCropBitmap: Bitmap? = null
+        val pipCropBitmaps = mutableListOf<Bitmap>()
         var previewBitmap: Bitmap? = null
 
         var origWidth = 0
@@ -161,6 +163,33 @@ object ScreenshotProcessor {
                             )
                             Canvas(actionCrop).drawBitmap(copied, actionSrc, dstRect, scalePaint)
                             actionFeedCropBitmap = actionCrop
+                        }
+
+                        // Extract exact native-resolution 224x224 crops for any active Picture-in-Picture
+                        // windows so small PiP videos on the Home screen or over another app are classified
+                        // at full clarity without dilution from the surrounding wallpaper/UI.
+                        if (pipWindowBounds.isNotEmpty() && origWidth > 0 && origHeight > 0) {
+                            for (bounds in pipWindowBounds) {
+                                val left = bounds.left.coerceIn(0, origWidth - 2)
+                                val top = bounds.top.coerceIn(0, origHeight - 2)
+                                val right = bounds.right.coerceIn(left + 1, origWidth)
+                                val bottom = bounds.bottom.coerceIn(top + 1, origHeight)
+                                if ((right - left) >= 64 && (bottom - top) >= 64) {
+                                    val pipCrop = Bitmap.createBitmap(
+                                        CLASSIFIER_TARGET_SIZE,
+                                        CLASSIFIER_TARGET_SIZE,
+                                        Bitmap.Config.ARGB_8888
+                                    )
+                                    BufferReleaseTracker.onBitmapAllocated()
+                                    Canvas(pipCrop).drawBitmap(
+                                        copied,
+                                        Rect(left, top, right, bottom),
+                                        dstRect,
+                                        scalePaint
+                                    )
+                                    pipCropBitmaps.add(pipCrop)
+                                }
+                            }
                         }
 
                         if (holdInMemoryPreview) {
@@ -245,11 +274,13 @@ object ScreenshotProcessor {
                 centerFeedCropBitmap?.let { if (!it.isRecycled) add(it) }
                 actionFeedCropBitmap?.let { if (!it.isRecycled) add(it) }
             }
+            val validPipCrops = pipCropBitmaps.filter { !it.isRecycled }
             val classification = DetectionEngine.evaluateFrame(
                 downsampledBitmap = classifierBmp,
                 packageName = packageName,
                 windowId = windowId,
-                nativeRoiCrops = nativeCrops
+                nativeRoiCrops = nativeCrops,
+                pipRoiCrops = validPipCrops
             )
 
             BufferReleaseTracker.recordCaptureSuccess(
@@ -310,6 +341,14 @@ object ScreenshotProcessor {
                 BufferReleaseTracker.onBitmapRecycled()
             }
             actionFeedCropBitmap = null
+
+            for (pipBmp in pipCropBitmaps) {
+                if (!pipBmp.isRecycled) {
+                    pipBmp.recycle()
+                }
+                BufferReleaseTracker.onBitmapRecycled()
+            }
+            pipCropBitmaps.clear()
         }
     }
 }

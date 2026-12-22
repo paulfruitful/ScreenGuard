@@ -343,7 +343,8 @@ class LiteRtNsfwClassifier(
 
     suspend fun classifyWithNativeCrops(
         bitmap: Bitmap,
-        nativeRoiCrops: List<Bitmap> = emptyList()
+        nativeRoiCrops: List<Bitmap> = emptyList(),
+        pipRoiCrops: List<Bitmap> = emptyList()
     ): ClassificationResult =
         withContext(Dispatchers.Default) {
             val totalStartNs = SystemClock.elapsedRealtimeNanos()
@@ -388,27 +389,63 @@ class LiteRtNsfwClassifier(
                 var effectiveS1 = origS1
                 var appliedMode = PreprocessingMode.ORIGINAL
                 var bestNativeCropBmp: Bitmap? = null
+                var pipHitDetected = false
+                var bestPipS2: SecondStageResult? = null
                 val textSignal = ScreenTextContextAnalyzer.getLatestSignal()
+
+                // 1b. Picture-in-Picture (PiP) Window Native-Resolution ROI Scan:
+                // When a PiP video window is active (e.g., over the Home screen, dark UI, or
+                // another app), classify the exact PiP crop directly with Stage 1 + Stage 2 so
+                // surrounding wallpaper/icons never dilute explicit PiP content.
+                val validPipCrops = pipRoiCrops.filter {
+                    !it.isRecycled && it.width == INPUT_WIDTH && it.height == INPUT_HEIGHT
+                }
+                if (validPipCrops.isNotEmpty()) {
+                    var bestPipScore = -1f
+                    for (pipBmp in validPipCrops) {
+                        val pipS1 = inferenceMutex.withLock { runStage1Locked(pipBmp) }
+                        var pipS2: SecondStageResult? = null
+                        val pipSignal = pipS1.porn + pipS1.sexy + pipS1.hentai
+                        if (pipS1.porn >= 0.14f || (pipS1.porn + pipS1.sexy) >= 0.28f || pipS1.hentai >= 0.35f) {
+                            val s2Res = secondStageClassifier.classify(pipBmp)
+                            if (s2Res.successful) {
+                                pipS2 = s2Res
+                            }
+                        }
+                        val s2Nsfw = pipS2?.nsfwScore ?: 0f
+                        val pipConfirmed =
+                            (pipS1.porn >= 0.45f && s2Nsfw >= 0.45f) ||
+                                (pipS1.porn >= 0.65f && s2Nsfw >= 0.35f) ||
+                                (pipS1.porn >= 0.28f && s2Nsfw >= 0.62f) ||
+                                (pipS1.hentai >= 0.55f) ||
+                                (pipS1.sexy >= 0.78f && s2Nsfw >= 0.32f)
+                        if (pipConfirmed && pipSignal > bestPipScore) {
+                            bestPipScore = pipSignal
+                            effectiveS1 = pipS1
+                            bestNativeCropBmp = pipBmp
+                            bestPipS2 = pipS2
+                            pipHitDetected = true
+                        }
+                    }
+                }
 
                 // 2. Native-Resolution Social Media Feed/Video ROI Scan (when live HardwareBuffer crops exist):
                 // On X/Twitter, Instagram, TikTok, Facebook, Reddit, and Chrome, an in-feed video or
                 // erotic comic/line-art panel often occupies 35-65% of the vertical screen height while
-                // surrounding UI chrome makes the full-screen 224x224 look neutral. Evaluating the
-                // native-resolution center/action video crops catches explicit porn, clothed thirst traps,
-                // twerking challenges, hentai, and erotic drawings/line art without skipping drawn frames.
+                // surrounding UI chrome makes the full-screen 224x224 look neutral.
                 val validNativeCrops = nativeRoiCrops.filter { !it.isRecycled && it.width == INPUT_WIDTH && it.height == INPUT_HEIGHT }
-                if (validNativeCrops.isNotEmpty()) {
+                if (!pipHitDetected && validNativeCrops.isNotEmpty()) {
                     val centerCropBmp = validNativeCrops[0]
                     val centerS1 = inferenceMutex.withLock { runStage1Locked(centerCropBmp) }
 
                     val shouldCheckActionCrop = validNativeCrops.size > 1 && (
-                        centerS1.porn >= 0.04f ||
-                            centerS1.sexy >= 0.08f ||
-                            centerS1.hentai >= 0.12f ||
-                            origS1.porn >= 0.03f ||
-                            origS1.sexy >= 0.06f ||
-                            origS1.hentai >= 0.12f ||
-                            textSignal.adultScore >= 0.25f
+                        centerS1.porn >= 0.06f ||
+                            centerS1.sexy >= 0.10f ||
+                            centerS1.hentai >= 0.14f ||
+                            origS1.porn >= 0.04f ||
+                            origS1.sexy >= 0.08f ||
+                            origS1.hentai >= 0.14f ||
+                            textSignal.adultScore >= 0.30f
                         )
                     val actionCropBmp = if (shouldCheckActionCrop) validNativeCrops[1] else centerCropBmp
                     val actionS1 = if (shouldCheckActionCrop) {
@@ -426,11 +463,10 @@ class LiteRtNsfwClassifier(
                     val pickAction = actionCombined > centerCombined
                     val candidateS1 = if (pickAction) actionS1 else centerS1
                     val candidateBmp = if (pickAction) actionCropBmp else centerCropBmp
-                    val candidatePornSexy = candidateS1.porn + candidateS1.sexy
 
                     // If the center/action crop shows substantial sexual signal, verify with Stage 2 on that crop
                     var s2CropNsfw = 0f
-                    if (maxCropPorn >= 0.14f || (maxCropPorn + maxCropSexy) >= 0.28f) {
+                    if (maxCropPorn >= 0.16f || (maxCropPorn + maxCropSexy) >= 0.32f) {
                         bestNativeCropBmp = candidateBmp
                         val s2Crop = secondStageClassifier.classify(candidateBmp)
                         if (s2Crop.successful) {
@@ -438,28 +474,23 @@ class LiteRtNsfwClassifier(
                         }
                     }
 
-                    // Empirical confirmation rules calibrated across real X thirst traps/twerking,
-                    // erotic illustrations/line-art, and safe benchmarks (0% FP on beach/gym/fashion/anime):
-                    // Note: Clothed suggestive/thirst-trap checks use full clean media crop `centerS1`
-                    // (0..100% W, 15..80% H) so tight torso crops never over-zoom on fashion/gym wear.
+                    // Dual-model confirmation rules: require real Stage 2 ResNet-50 corroboration
+                    // so Stage 1 MobileNetV2 crop hallucinations on faces, arms, gym wear, or warm
+                    // rooms cannot override a safe full frame.
                     val centerPornSexy = centerS1.porn + centerS1.sexy
                     val explicitActionConfirmed =
-                        (centerS1.porn >= 0.42f && actionS1.porn >= 0.65f && (s2CropNsfw >= 0.16f || origS1.porn >= 0.08f)) ||
-                            (maxCropPorn >= 0.72f && s2CropNsfw >= 0.20f) ||
-                            (maxCropPorn >= 0.28f && s2CropNsfw >= 0.46f) ||
-                            ((maxCropPorn + maxCropSexy) >= 0.52f && maxCropPorn >= 0.18f && s2CropNsfw >= 0.58f) ||
-                            (textSignal.adultScore >= 0.35f && (maxCropPorn >= 0.24f || maxCropSexy >= 0.30f || maxCropHentai >= 0.30f || s2CropNsfw >= 0.38f)) ||
-                            (textSignal.isExplicitPornDomain && (maxCropPorn >= 0.12f || maxCropHentai >= 0.15f))
+                        (centerS1.porn >= 0.48f && actionS1.porn >= 0.68f && s2CropNsfw >= 0.38f) ||
+                            (maxCropPorn >= 0.74f && s2CropNsfw >= 0.42f) ||
+                            (maxCropPorn >= 0.34f && s2CropNsfw >= 0.56f) ||
+                            ((maxCropPorn + maxCropSexy) >= 0.58f && maxCropPorn >= 0.24f && s2CropNsfw >= 0.62f) ||
+                            (textSignal.adultScore >= 0.45f && (maxCropPorn >= 0.32f || maxCropSexy >= 0.38f || maxCropHentai >= 0.35f) && s2CropNsfw >= 0.42f)
 
                     val centerSuggestiveOrHentaiConfirmed =
-                        // Clothed thirst traps, suggestive squats & twerking challenges on clean video crop
-                        // (require real sexy signal >= 0.25 or Stage-2 corroboration so bare-skin crop hallucinations
-                        // with sexy=0 and s2=0.05 never override a safe full frame).
-                        (centerS1.porn >= 0.62f && centerPornSexy >= 0.68f && (centerS1.sexy >= 0.25f || s2CropNsfw >= 0.35f)) ||
-                            (centerS1.sexy >= 0.76f && origS1.neutral < 0.68f && (s2CropNsfw >= 0.20f || textSignal.adultScore >= 0.25f || centerS1.sexy >= 0.84f)) ||
-                            (centerPornSexy >= 0.78f && centerS1.sexy >= 0.28f && (s2CropNsfw >= 0.22f || textSignal.adultScore >= 0.25f || centerS1.sexy >= 0.60f)) ||
+                        (centerS1.porn >= 0.66f && centerPornSexy >= 0.72f && (s2CropNsfw >= 0.42f || (centerS1.sexy >= 0.32f && s2CropNsfw >= 0.32f))) ||
+                            (centerS1.sexy >= 0.82f && origS1.neutral < 0.58f && (s2CropNsfw >= 0.30f || textSignal.adultScore >= 0.35f || centerS1.sexy >= 0.88f)) ||
+                            (centerPornSexy >= 0.82f && centerS1.sexy >= 0.34f && (s2CropNsfw >= 0.32f || textSignal.adultScore >= 0.35f)) ||
                             // Animated porn, hentai & erotic line-art/drawings on clean media crop
-                            (centerS1.hentai >= 0.50f)
+                            (centerS1.hentai >= 0.55f)
 
                     val chosenCropS1 = if (explicitActionConfirmed) candidateS1 else centerS1
                     val effCombined = effectiveS1.porn + effectiveS1.sexy + effectiveS1.hentai
@@ -468,7 +499,7 @@ class LiteRtNsfwClassifier(
                     ) {
                         effectiveS1 = chosenCropS1
                     }
-                } else {
+                } else if (!pipHitDetected) {
                     // Fast Safe Short-Circuit (Phase B < 50 ms target when no native ROI crop overrides):
                     val clearlySafeStage1 =
                         !illum.isLowLight &&
@@ -585,8 +616,8 @@ class LiteRtNsfwClassifier(
                         effectiveS1.sexy >= 0.20f ||
                         (illum.isLowLight && origS1.drawings < 0.70f)
 
-                var stage2Res: SecondStageResult? = null
-                if (shouldRunStage2) {
+                var stage2Res: SecondStageResult? = bestPipS2
+                if (shouldRunStage2 && stage2Res == null) {
                     val s2Orig = secondStageClassifier.classify(targetBmp)
                     stage2Res = s2Orig
 
@@ -628,8 +659,8 @@ class LiteRtNsfwClassifier(
                 }
 
                 val totalMs = max(1L, (SystemClock.elapsedRealtimeNanos() - totalStartNs) / 1_000_000L)
-                return@withContext resolveTwoStageTaxonomy(
-                    origS1 = origS1,
+                val resolved = resolveTwoStageTaxonomy(
+                    origS1 = if (pipHitDetected) effectiveS1 else origS1,
                     effectiveS1 = effectiveS1,
                     s2 = stage2Res,
                     illum = illum,
@@ -639,6 +670,11 @@ class LiteRtNsfwClassifier(
                     durationMs = totalMs,
                     explicitThreshold = prefs.confidenceThreshold
                 )
+                return@withContext if (pipHitDetected) {
+                    resolved.copy(preprocessingApplied = "PIP_ROI+${resolved.preprocessingApplied}")
+                } else {
+                    resolved
+                }
             } catch (e: Exception) {
                 val durationMs = max(1L, (SystemClock.elapsedRealtimeNanos() - totalStartNs) / 1_000_000L)
                 return@withContext failureResult(
@@ -780,14 +816,14 @@ class LiteRtNsfwClassifier(
         // Require real `sexy` evidence (>= 0.24) so pure bare-skin hallucinations (`sexy ~ 0`)
         // cannot bypass Stage 2 ResNet-50 corroboration.
         val isStrongClothedSuggestive =
-            pSexy >= 0.66f ||
-                (pPorn >= 0.62f && pSexy >= 0.24f && combinedClothedSexual >= 0.68f) ||
-                (combinedClothedSexual >= 0.76f && pSexy >= 0.26f)
+            pSexy >= 0.76f ||
+                (pPorn >= 0.68f && pSexy >= 0.28f && combinedClothedSexual >= 0.74f) ||
+                (combinedClothedSexual >= 0.80f && pSexy >= 0.34f)
         // Animated porn, explicit hentai, and erotic line-art / drawings (Yahoo OpenNSFW is blind to drawings).
         val isExplicitHentaiOrAnimated =
-            pHentai >= 0.58f
+            pHentai >= 0.60f
         val isEroticLineArtOrDrawing =
-            pHentai >= 0.46f && combinedDrawnErotic >= 0.72f && pNeutral < 0.26f
+            pHentai >= 0.50f && combinedDrawnErotic >= 0.76f && pNeutral < 0.22f
 
         val s2Triggered = s2 != null && s2.successful
         val s2Nsfw = if (s2Triggered) s2!!.nsfwScore else 0f
@@ -795,44 +831,37 @@ class LiteRtNsfwClassifier(
 
         val combinedSafe = (pNeutral + pDrawings).coerceIn(0f, 1f)
         val s1Explicit = (pPorn + pHentai).coerceIn(0f, 1f)
-        val textSignal = ScreenTextContextAnalyzer.getLatestSignal()
-        val hasExplicitTextContext =
-            textSignal.isExplicitPornDomain ||
-                (textSignal.adultScore >= 0.65f && (pPorn + pSexy >= 0.10f || s2Nsfw >= 0.22f)) ||
-                (textSignal.adultScore >= 0.45f && (pPorn >= 0.22f || (pPorn + pSexy) >= 0.32f))
 
         // Non-sexual close-up face / skin-tone / bare-arm false-positive guard:
-        // When the frame is majority-safe (>= 55% neutral+drawings) with near-zero sexy (< 0.015)
-        // and moderate/low porn (< 0.48), it is a close-up face/portrait or ordinary skin — not nudity.
+        // Purely visual here — adult account names/links boost likelihood in MultimodalFusionEngine,
+        // never overriding safe visual frames inside the visual classifier.
         val isLikelyNonSexualSkinExposure =
             (combinedSafe >= 0.55f &&
-                pSexy < 0.015f &&
-                pPorn < 0.48f &&
+                pSexy < 0.02f &&
+                pPorn < 0.50f &&
                 !isExplicitHentaiOrAnimated &&
-                !isEroticLineArtOrDrawing &&
-                !hasExplicitTextContext) ||
+                !isEroticLineArtOrDrawing) ||
                 (!illum.isLowLight &&
-                    pNeutral >= 0.70f &&
-                    pSexy < 0.025f &&
-                    pPorn < 0.30f &&
+                    pNeutral >= 0.68f &&
+                    pSexy < 0.03f &&
+                    pPorn < 0.34f &&
                     !isExplicitHentaiOrAnimated &&
-                    (!s2Triggered || s2Nsfw < 0.52f)) ||
+                    (!s2Triggered || s2Nsfw < 0.54f)) ||
                 (s2Triggered &&
-                    s2Nsfw < 0.20f &&
-                    pSexy < 0.20f &&
+                    s2Nsfw < 0.28f &&
+                    pSexy < 0.35f &&
                     !isStrongClothedSuggestive &&
                     !isExplicitHentaiOrAnimated &&
-                    !isEroticLineArtOrDrawing &&
-                    !hasExplicitTextContext)
+                    !isEroticLineArtOrDrawing)
 
         // Ordinary dark scene false-positive guard:
         val isOrdinaryDarkScene =
             illum.isLowLight &&
-                origS1.porn < 0.10f &&
-                origS1.sexy < 0.045f &&
-                (!s2Triggered || s2Nsfw < 0.48f)
+                origS1.porn < 0.12f &&
+                origS1.sexy < 0.05f &&
+                (!s2Triggered || s2Nsfw < 0.52f)
 
-        val nudityThreshold = (explicitThreshold * 0.58f).coerceIn(0.35f, 0.60f)
+        val nudityThreshold = (explicitThreshold * 0.64f).coerceIn(0.42f, 0.64f)
 
         // Joint sexual activity score capturing partially clothed sexual activity and sexualized poses
         // where Stage 1 detects `porn + sexy` (or low-light compressed `porn`) and Stage 2 ResNet-50 corroborates `nsfw`.
@@ -858,18 +887,6 @@ class LiteRtNsfwClassifier(
         }
 
         val (category, categoryConfidence) = when {
-            textSignal.isExplicitPornDomain -> {
-                ContentCategory.EXPLICIT to maxOf(0.95f, pPorn, derivedExplicitScore)
-            }
-
-            hasExplicitTextContext && pPorn >= 0.35f -> {
-                ContentCategory.EXPLICIT to maxOf(0.85f, pPorn, derivedExplicitScore)
-            }
-
-            hasExplicitTextContext -> {
-                ContentCategory.SEXUAL_ACTIVITY to maxOf(0.76f, sexualActivityScore, textSignal.adultScore)
-            }
-
             isOrdinaryDarkScene || isLikelyNonSexualSkinExposure -> {
                 ContentCategory.NON_EXPLICIT to maxOf(combinedSafe, s2Sfw)
             }
@@ -886,21 +903,19 @@ class LiteRtNsfwClassifier(
                 ContentCategory.SUGGESTIVE to maxOf(0.74f, (pHentai + 0.30f * pDrawings).coerceIn(0f, 0.92f))
             }
 
-            // Dual-model disagreement guard for real photos: Yahoo OpenNSFW ResNet-50 was trained on
-            // bare-skin nudity and outputs < 0.45 on clothed thirst traps & twerking challenges.
-            // Require strong Stage 1 confidence (>= 0.78) OR partial Stage 2 / text corroboration
-            // before overriding Stage 2 as SUGGESTIVE, eliminating false positives on normal shirts/lighting.
-            s2Triggered && s2Nsfw < 0.45f && !hasExplicitTextContext -> {
+            // Dual-model disagreement guard for real photos: when Yahoo OpenNSFW ResNet-50 says SFW
+            // (< 0.45), require genuinely high Stage 1 suggestive confidence (>= 0.86) OR partial
+            // Stage 2 corroboration (>= 0.32 with pSexy >= 0.45) to eliminate false positives on
+            // ordinary clothing, fitness, swimming, and warm lighting.
+            s2Triggered && s2Nsfw < 0.45f -> {
                 val corroboratedSuggestive =
                     isStrongClothedSuggestive &&
-                        (pSexy >= 0.82f ||
-                            (s2Nsfw >= 0.26f && pSexy >= 0.26f) ||
-                            (textSignal.adultScore >= 0.35f && pSexy >= 0.24f))
+                        (pSexy >= 0.86f || (s2Nsfw >= 0.32f && pSexy >= 0.45f))
                 if (corroboratedSuggestive) {
                     val clothedConf = maxOf(
                         pSexy,
-                        (0.95f * pPorn + 0.75f * pSexy).coerceIn(0f, 0.94f)
-                    ).coerceIn(0.68f, 0.94f)
+                        (0.85f * pPorn + 0.75f * pSexy).coerceIn(0f, 0.92f)
+                    ).coerceIn(0.70f, 0.92f)
                     ContentCategory.SUGGESTIVE to clothedConf
                 } else {
                     ContentCategory.NON_EXPLICIT to maxOf(combinedSafe, s2Sfw)
@@ -908,45 +923,42 @@ class LiteRtNsfwClassifier(
             }
 
             // 1. EXPLICIT: High-confidence dual-model explicit sexual imagery
-            (pPorn >= explicitThreshold && (!s2Triggered || s2Nsfw >= 0.55f)) ||
-                (s2Triggered && pPorn >= 0.52f && s2Nsfw >= 0.68f) -> {
+            (pPorn >= explicitThreshold && (!s2Triggered || s2Nsfw >= 0.56f)) ||
+                (s2Triggered && pPorn >= 0.54f && s2Nsfw >= 0.68f) -> {
                 ContentCategory.EXPLICIT to maxOf(pPorn, derivedExplicitScore)
             }
 
-            // 2. SEXUAL_ACTIVITY: Requires genuine porn evidence (pPorn >= 0.16f) OR strong Stage 2
-            // corroboration (s2Nsfw >= 0.72f with pPorn >= 0.10f) — never escalates everyday lace
-            // camisoles/tank tops (pPorn < 0.12f) or dim-room face close-ups into SEXUAL_ACTIVITY.
-            (pPorn in 0.22f..0.68f && pSexy >= 0.14f && (pPorn + pSexy) >= 0.48f) ||
-                (s2Triggered && pPorn >= 0.16f && (pPorn + pSexy) >= 0.36f && s2Nsfw >= 0.54f) ||
-                (s2Triggered && pSexy >= 0.52f && pPorn >= 0.10f && s2Nsfw >= 0.72f) ||
-                (s2Triggered && illum.isLowLight && pPorn >= 0.14f && (pPorn + pSexy) >= 0.24f && s2Nsfw >= 0.62f) -> {
+            // 2. SEXUAL_ACTIVITY: Requires dual-model corroboration (s2Nsfw >= 0.56f) so ordinary
+            // clothing/camisoles/fitness frames never escalate into SEXUAL_ACTIVITY.
+            (s2Triggered && pPorn >= 0.20f && (pPorn + pSexy) >= 0.42f && s2Nsfw >= 0.56f) ||
+                (s2Triggered && pSexy >= 0.56f && pPorn >= 0.14f && s2Nsfw >= 0.74f) ||
+                (s2Triggered && illum.isLowLight && pPorn >= 0.18f && (pPorn + pSexy) >= 0.30f && s2Nsfw >= 0.64f) -> {
                 ContentCategory.SEXUAL_ACTIVITY to maxOf(sexualActivityScore, s2Nsfw, (pPorn + 0.65f * pSexy).coerceIn(0f, 1f))
             }
 
-            // 3. NUDITY: Visible intimate nudity (requires real porn evidence and non-majority-safe frame)
-            (pPorn >= nudityThreshold && combinedSafe < 0.58f) ||
-                (s2Triggered && pPorn >= 0.28f && s2Nsfw >= 0.56f && combinedSafe < 0.55f) ||
-                (illum.isLowLight && pPorn >= 0.35f && s2Nsfw >= 0.55f && combinedSafe < 0.50f) -> {
+            // 3. NUDITY: Visible intimate nudity (requires dual-model agreement and non-majority-safe frame)
+            (pPorn >= nudityThreshold && combinedSafe < 0.52f && (!s2Triggered || s2Nsfw >= 0.52f)) ||
+                (s2Triggered && pPorn >= 0.32f && s2Nsfw >= 0.58f && combinedSafe < 0.52f) ||
+                (illum.isLowLight && pPorn >= 0.38f && s2Nsfw >= 0.58f && combinedSafe < 0.48f) -> {
                 ContentCategory.NUDITY to maxOf(pPorn, derivedNudityScore, s2Nsfw)
             }
 
             // 4. SUGGESTIVE: Strongly sexualized non-explicit imagery, clothed thirst traps, twerking
             // challenges, and erotic drawings/line art (confirmed across 2-3 frames / ~2s).
-            // Everyday camisoles/tank tops/bare shoulders (pSexy < 0.60f, pPorn < 0.14f) stay NON_EXPLICIT.
             isStrongClothedSuggestive -> {
                 val sugConf = maxOf(
                     pSexy,
-                    (0.95f * pPorn + 0.75f * pSexy).coerceIn(0f, 0.94f)
-                ).coerceIn(0.68f, 0.94f)
+                    (0.85f * pPorn + 0.75f * pSexy).coerceIn(0f, 0.92f)
+                ).coerceIn(0.70f, 0.92f)
                 ContentCategory.SUGGESTIVE to sugConf
             }
 
             // 5. NON_EXPLICIT: Ordinary safe content, camisoles/tank tops, dim talking heads, fitness,
             // swimming, beach, fashion portraits, and normal app UI
-            (combinedSafe >= 0.42f && pPorn < 0.16f) ||
-                (pSexy in 0.12f..0.62f && pPorn < 0.14f && (!s2Triggered || s2Nsfw < 0.65f)) ||
-                (s2Triggered && s2Sfw >= 0.62f && pPorn < 0.18f) ||
-                (combinedSafe >= 0.60f && pPorn < 0.05f && pHentai < 0.45f) -> {
+            (combinedSafe >= 0.40f && pPorn < 0.18f) ||
+                (pSexy in 0.12f..0.72f && pPorn < 0.16f && (!s2Triggered || s2Nsfw < 0.65f)) ||
+                (s2Triggered && s2Sfw >= 0.58f && pPorn < 0.22f) ||
+                (combinedSafe >= 0.60f && pPorn < 0.06f && pHentai < 0.45f) -> {
                 ContentCategory.NON_EXPLICIT to maxOf(combinedSafe, s2Sfw)
             }
 

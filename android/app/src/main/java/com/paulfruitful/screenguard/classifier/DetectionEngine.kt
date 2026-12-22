@@ -125,7 +125,8 @@ object DetectionEngine {
         packageName: String,
         windowId: Int,
         bypassDuplicateCheck: Boolean = false,
-        nativeRoiCrops: List<Bitmap> = emptyList()
+        nativeRoiCrops: List<Bitmap> = emptyList(),
+        pipRoiCrops: List<Bitmap> = emptyList()
     ): ClassificationResult {
         val prefs = LocalStorage.getPreferences()
 
@@ -151,8 +152,9 @@ object DetectionEngine {
         }
 
         try {
-            // 2. Duplicate-frame detection combining full-screen dHash + center-feed dHash so in-feed
-            // video playback on X/Twitter, Instagram, TikTok, etc. is never mistaken for a static screen.
+            // 2. Duplicate-frame detection combining full-screen dHash + center-feed dHash (+ PiP dHash)
+            // so in-feed video playback or Picture-in-Picture video over a static home screen is never
+            // mistaken for a static screen.
             val fullHash = PerceptualFrameHasher.computeDHash64(downsampledBitmap)
             val centerCrop = nativeRoiCrops.firstOrNull { !it.isRecycled }
             val centerHash = if (centerCrop != null) {
@@ -160,7 +162,15 @@ object DetectionEngine {
             } else {
                 0L
             }
-            val frameHash = fullHash xor java.lang.Long.rotateLeft(centerHash, 17)
+            val primaryPipCrop = pipRoiCrops.firstOrNull { !it.isRecycled }
+            val pipHash = if (primaryPipCrop != null) {
+                PerceptualFrameHasher.computeDHash64(primaryPipCrop)
+            } else {
+                0L
+            }
+            val frameHash = fullHash xor
+                java.lang.Long.rotateLeft(centerHash, 17) xor
+                java.lang.Long.rotateLeft(pipHash, 33)
             val frameHashHex = PerceptualFrameHasher.formatHex(frameHash)
             val nowElapsed = SystemClock.elapsedRealtime()
 
@@ -191,10 +201,12 @@ object DetectionEngine {
                 }
             }
 
-            // 3. Execute real on-device LiteRT inference (with native-resolution ROI crops when available)
+            // 3. Execute real on-device LiteRT inference (with native-resolution ROI & PiP crops when available)
             val classifier = activeClassifier
-            val rawInference = if (classifier is LiteRtNsfwClassifier && nativeRoiCrops.isNotEmpty()) {
-                classifier.classifyWithNativeCrops(downsampledBitmap, nativeRoiCrops)
+            val rawInference = if (classifier is LiteRtNsfwClassifier &&
+                (nativeRoiCrops.isNotEmpty() || pipRoiCrops.isNotEmpty())
+            ) {
+                classifier.classifyWithNativeCrops(downsampledBitmap, nativeRoiCrops, pipRoiCrops)
             } else {
                 classifier.classify(downsampledBitmap)
             }
@@ -224,11 +236,18 @@ object DetectionEngine {
                     rawResult.sexyScore >= 0.18f ||
                     rawResult.stage2NsfwScore >= 0.30f
 
-            latestContextEvidence = if (needsContextVerification && !downsampledBitmap.isRecycled) {
+            val isPipHit = rawResult.preprocessingApplied.contains("PIP_ROI") && primaryPipCrop != null
+            val contextTargetBmp = if (isPipHit && !primaryPipCrop!!.isRecycled) {
+                primaryPipCrop
+            } else {
+                downsampledBitmap
+            }
+
+            latestContextEvidence = if (needsContextVerification && !contextTargetBmp.isRecycled) {
                 val baseCtx = OnDeviceContextVerifier.verifyFrame(
-                    bitmap = downsampledBitmap,
-                    accessibilityText = ScreenTextContextAnalyzer.getLatestRawText(),
-                    runOcr = true
+                    bitmap = contextTargetBmp,
+                    accessibilityText = if (isPipHit) "" else ScreenTextContextAnalyzer.getLatestRawText(),
+                    runOcr = !isPipHit
                 )
                 // 3c. Normal-content verifier (EfficientNet-Lite0, 1000 everyday classes):
                 // Run ONLY when Stage 1/2 flagged a suspicious non-hentai frame so safe screens
@@ -245,15 +264,19 @@ object DetectionEngine {
                             tag.startsWith("safe:puppy") || tag.startsWith("safe:kitten") ||
                             tag.startsWith("safe:animal") || tag.startsWith("safe:wildlife")
                     }
-                    val targetSceneBmp = centerCrop ?: downsampledBitmap
+                    val targetSceneBmp = if (isPipHit && !primaryPipCrop!!.isRecycled) {
+                        primaryPipCrop
+                    } else {
+                        centerCrop ?: downsampledBitmap
+                    }
                     var sceneEvidence = NonSexualSceneVerifier.verify(
                         bitmap = targetSceneBmp,
                         hasPetOrAnimalTextHint = hasAnimalTextHint
                     )
-                    // Layered full-frame fallback: if the center crop zoomed into skin/background
-                    // and didn't confirm a non-sexual scene, check the full downsampled frame too
-                    // so off-center pets, food, vehicles, landscapes, or UI screens still veto.
-                    if (!sceneEvidence.isConfirmedNonSexualScene &&
+                    // Layered full-frame fallback (skipped for PiP hits so surrounding home-screen
+                    // icons or dark wallpaper never veto explicit content inside the PiP window).
+                    if (!isPipHit &&
+                        !sceneEvidence.isConfirmedNonSexualScene &&
                         centerCrop != null &&
                         targetSceneBmp !== downsampledBitmap &&
                         !downsampledBitmap.isRecycled

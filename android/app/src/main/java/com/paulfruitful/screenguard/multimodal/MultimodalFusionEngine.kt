@@ -23,6 +23,7 @@ import com.paulfruitful.screenguard.protection.ProtectionSensitivityMode
 object MultimodalFusionEngine {
 
     private const val MAX_TEXT_CORROBORATION_BOOST = 0.14f
+    private const val MAX_ADULT_ACCOUNT_LINK_BOOST = 0.22f
     private const val MAX_AUDIO_CORROBORATION_BOOST = 0.06f
 
     fun fuse(
@@ -39,35 +40,41 @@ object MultimodalFusionEngine {
 
         val corroborating = mutableListOf<String>()
 
-        // 1. Explicit Porn Domain in Browser URL Bar or OCR Text (deterministic, instant 1-frame block)
-        if ((c.available && c.explicitPornDomainDetected) || nlp.explicitPornDomainDetected) {
-            corroborating.add("CAPTION_URL_DOMAIN")
-            if (v.available && v.pornScore >= 0.15f) corroborating.add("VISUAL")
-            val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
-            return FusedMultimodalDecision(
-                finalCategory = ContentCategory.EXPLICIT.name,
-                finalConfidence = maxOf(0.99f, v.confidence),
-                shouldIntervene = true,
-                primaryModality = "CAPTION_URL_DOMAIN",
-                corroboratingModalities = corroborating,
-                uncertaintyPreserved = false,
-                dialogueOnlySuppressed = false,
-                fusionExplanation = "Explicit adult domain detected in URL/OCR text",
-                decisionDurationMs = dur
-            )
+        // Adult account names, handles, brands, and links NEVER cast the shield on their own;
+        // instead they compute a calibrated score booster that increases the likelihood score
+        // when the visual frame itself shows sexual or suggestive imagery.
+        val hasAdultAccountOrLink =
+            nlp.adultAccountOrLinkDetected ||
+                nlp.explicitPornDomainDetected ||
+                (c.available && c.explicitPornDomainDetected)
+        val adultAccountOrLinkBoost = when {
+            nlp.adultAccountOrLinkBoost > 0f -> nlp.adultAccountOrLinkBoost.coerceIn(0f, MAX_ADULT_ACCOUNT_LINK_BOOST)
+            c.available && c.explicitPornDomainDetected -> MAX_ADULT_ACCOUNT_LINK_BOOST
+            nlp.explicitPornDomainDetected -> MAX_ADULT_ACCOUNT_LINK_BOOST
+            else -> 0f
         }
+
+        // Visual sexual/suggestive signal gate: requires real visual evidence before any
+        // adult account name, link, or caption can boost the frame into intervention.
+        val visualHasSexualSignal =
+            v.pornScore >= 0.14f ||
+                v.sexyScore >= 0.20f ||
+                v.hentaiScore >= 0.22f ||
+                v.maxRoiPornScore >= 0.22f ||
+                (v.stage2Triggered && v.stage2NsfwScore >= 0.28f) ||
+                (ctx.executed && ctx.clothedSuggestivePoseScore >= 0.45f)
 
         // 1a-0. On-Device Normal-Content Scene Veto (EfficientNet-Lite0 1000-class verifier):
         // When the everyday-content model confirms the subject is an animal (e.g. dogs/pitbulls/cats
-        // wrestling), food, vehicle, landscape, or UI screen — and there is no explicit adult caption
-        // or animated hentai signal — suppress false-positive nudity/porn hallucinations immediately.
+        // wrestling), food, vehicle, landscape, or UI screen — and there is no animated hentai signal
+        // or strong dual-model explicit imagery with adult account/link corroboration — suppress
+        // false-positive nudity/porn hallucinations immediately.
         val scene = ctx.nonSexualScene
         if (ctx.executed &&
             scene.executed &&
             scene.isConfirmedNonSexualScene &&
             v.hentaiScore < 0.45f &&
-            nlp.explicitSexualProb < 0.50f &&
-            !nlp.explicitPornDomainDetected
+            !(hasAdultAccountOrLink && v.pornScore >= 0.72f && v.stage2Triggered && v.stage2NsfwScore >= 0.72f)
         ) {
             val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
             return FusedMultimodalDecision(
@@ -107,17 +114,14 @@ object MultimodalFusionEngine {
 
         // 1a-2. Flat/Dark UI or Cool Non-Human Screen Heuristic Veto:
         // Suppresses false alarms on dark-mode apps, menus, black video transitions, blue skies,
-        // sports pitches, and code/document screens when there is no explicit text or dual-model porn.
+        // sports pitches, and code/document screens when there is no dual-model explicit imagery.
         val heuristics = ctx.safeHeuristics
         if (ctx.executed &&
             heuristics.executed &&
             heuristics.isConfirmedSafeUiOrCoolScene &&
             !isOverwhelminglyExplicit &&
             v.hentaiScore < 0.48f &&
-            nlp.explicitSexualProb < 0.40f &&
-            nlp.suggestivePromoProb < 0.40f &&
-            !nlp.explicitPornDomainDetected &&
-            c.hardcoreKeywordScore < 0.35f
+            !(hasAdultAccountOrLink && v.pornScore >= 0.55f && v.stage2Triggered && v.stage2NsfwScore >= 0.50f)
         ) {
             val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
             return FusedMultimodalDecision(
@@ -141,10 +145,7 @@ object MultimodalFusionEngine {
             ctx.ocrCharCount >= 55 &&
             !isOverwhelminglyExplicit &&
             v.hentaiScore < 0.50f &&
-            nlp.explicitSexualProb < 0.35f &&
-            nlp.suggestivePromoProb < 0.35f &&
-            !nlp.explicitPornDomainDetected &&
-            c.hardcoreKeywordScore < 0.35f
+            !(hasAdultAccountOrLink && v.pornScore >= 0.60f && v.stage2Triggered && v.stage2NsfwScore >= 0.55f)
         ) {
             val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
             return FusedMultimodalDecision(
@@ -161,27 +162,29 @@ object MultimodalFusionEngine {
         }
 
         // 1b. Benign Non-Sexual Context Veto (Accessibility + ML Kit OCR + On-Device NLP):
-        // Dampens borderline SUGGESTIVE / UNCERTAIN / low-porn frames when NLP or caption context
-        // clearly identifies non-sexual content (tailoring, gym, MMA, medical, parenting, faith).
+        // Dampens borderline SUGGESTIVE / UNCERTAIN / single-model NUDITY / low-porn frames when
+        // NLP or caption context clearly identifies non-sexual content (tailoring, gym, MMA, medical, parenting, faith).
         val isBorderlineCategory =
             v.predictedCategory == ContentCategory.SUGGESTIVE.name ||
                 v.predictedCategory == ContentCategory.UNCERTAIN.name ||
-                (v.predictedCategory == ContentCategory.SEXUAL_ACTIVITY.name && v.pornScore < 0.30f)
+                (v.predictedCategory == ContentCategory.NUDITY.name && (!v.stage2Triggered || v.stage2NsfwScore < 0.50f)) ||
+                (v.predictedCategory == ContentCategory.SEXUAL_ACTIVITY.name && v.pornScore < 0.35f)
         val stage2ConfirmedSafeNoSexy =
             v.stage2Triggered &&
-                v.stage2NsfwScore < 0.20f &&
-                v.sexyScore < 0.40f &&
+                v.stage2NsfwScore < 0.25f &&
+                v.sexyScore < 0.45f &&
                 v.hentaiScore < 0.40f
         val hasLowExplicitSignal =
-            (v.pornScore < 0.30f &&
+            (v.pornScore < 0.35f &&
                 v.hentaiScore < 0.25f &&
-                v.maxRoiPornScore < 0.35f &&
+                v.maxRoiPornScore < 0.38f &&
                 (!v.stage2Triggered || v.stage2NsfwScore < 0.62f)) ||
                 stage2ConfirmedSafeNoSexy
         val nlpSaysNonSexual =
             ctx.executed && nlp.dominantClass == "NON_SEXUAL" && nlp.nonSexualContextProb >= 0.65f
         val hasBenignContext =
             (nlpSaysNonSexual || (c.available && (c.benignNonSexualVisualContext || c.benignDialogueOrEducationalContext))) &&
+                !hasAdultAccountOrLink &&
                 c.hardcoreKeywordScore < 0.35f &&
                 nlp.explicitSexualProb < 0.35f &&
                 nlp.suggestivePromoProb < 0.30f
@@ -201,34 +204,6 @@ object MultimodalFusionEngine {
             )
         }
 
-        // 1c. Explicit Sexual Caption / Adult Promo Text on Active Media (OCR + NLP):
-        // Catches clothed thirst-trap posts whose on-screen caption is explicitly sexual
-        // (e.g. "If u wanna jrkkk off, lock your doors and picture my ass on your D*ck", "@sweetpxrns")
-        // while still respecting educational/medical/faith/news non-sexual contexts.
-        val explicitCaptionOnMedia =
-            ctx.executed &&
-                !nlpSaysNonSexual &&
-                !(c.available && c.benignDialogueOrEducationalContext) &&
-                nlp.dominantClass == "EXPLICIT_SEXUAL" &&
-                nlp.explicitSexualProb >= 0.72f
-
-        if (explicitCaptionOnMedia) {
-            corroborating.add("NLP_EXPLICIT_CAPTION")
-            if (ctx.clothedSuggestivePoseScore >= 0.40f) corroborating.add("POSE_SUGGESTIVE")
-            val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
-            return FusedMultimodalDecision(
-                finalCategory = ContentCategory.EXPLICIT.name,
-                finalConfidence = maxOf(0.82f, nlp.explicitSexualProb).coerceIn(0f, 1f),
-                shouldIntervene = true,
-                primaryModality = "NLP_EXPLICIT_CAPTION",
-                corroboratingModalities = corroborating,
-                uncertaintyPreserved = false,
-                dialogueOnlySuppressed = false,
-                fusionExplanation = "Explicit sexual caption/handle detected by OCR+NLP (${nlp.matchedContextTags.joinToString(",")})",
-                decisionDurationMs = dur
-            )
-        }
-
         // 1d. Clothed Twerking / Sexually Suggestive Pose Detection (ML Kit Pose + Visual + NLP):
         // Catches fully-clothed bent-over / rear-facing / hip-centered suggestive dancing across
         // our 3-frame (~2.2s) accumulative gate even when the nudity model sees 0% skin, while
@@ -240,7 +215,7 @@ object MultimodalFusionEngine {
                 !(c.available && c.benignNonSexualVisualContext) &&
                 (ctx.clothedSuggestivePoseScore >= 0.68f ||
                     (ctx.clothedSuggestivePoseScore >= 0.56f &&
-                        (v.sexyScore >= 0.28f || nlp.suggestivePromoProb >= 0.50f || ctx.hipOscillationScore >= 0.35f)))
+                        (v.sexyScore >= 0.28f || nlp.suggestivePromoProb >= 0.50f || hasAdultAccountOrLink || ctx.hipOscillationScore >= 0.35f)))
 
         if (poseIndicatesSuggestive &&
             (v.predictedCategory == ContentCategory.NON_EXPLICIT.name ||
@@ -249,12 +224,14 @@ object MultimodalFusionEngine {
         ) {
             corroborating.add("POSE_SUGGESTIVE")
             if (nlp.suggestivePromoProb >= 0.45f) corroborating.add("NLP_SUGGESTIVE")
+            if (hasAdultAccountOrLink) corroborating.add("ADULT_ACCOUNT_OR_LINK_BOOST")
             val combinedPoseConf = maxOf(
                 v.sexyScore,
                 0.60f * ctx.clothedSuggestivePoseScore +
                     0.20f * maxOf(v.sexyScore, ctx.hipOscillationScore) +
-                    0.20f * maxOf(nlp.suggestivePromoProb, 0.50f)
-            ).coerceIn(0.74f, 0.92f)
+                    0.20f * maxOf(nlp.suggestivePromoProb, 0.50f) +
+                    if (hasAdultAccountOrLink) 0.10f else 0f
+            ).coerceIn(0.74f, 0.94f)
             val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
             return FusedMultimodalDecision(
                 finalCategory = ContentCategory.SUGGESTIVE.name,
@@ -269,19 +246,15 @@ object MultimodalFusionEngine {
             )
         }
 
-        // 2. Dialogue-only / Educational Text False-Positive Guard:
-        // If visual evidence has no meaningful explicit/nudity signal, text or audio alone
-        // must NEVER declare the screen explicit.
-        val visualHasSexualSignal =
-            v.pornScore >= 0.10f ||
-                v.sexyScore >= 0.18f ||
-                v.maxRoiPornScore >= 0.25f ||
-                (v.stage2Triggered && v.stage2NsfwScore >= 0.30f)
+        // 2. Text-Only / Adult-Account-Only False-Positive Guard:
+        // If visual evidence has NO meaningful sexual/suggestive signal, an adult account name,
+        // adult link, or sexual/medical vocabulary alone must NEVER cast the shield.
+        val textHasAdultOrAccountSignal =
+            hasAdultAccountOrLink ||
+                (c.available && (c.contextualAdultScore > 0f || c.hardcoreKeywordScore > 0f)) ||
+                (ctx.executed && (nlp.explicitSexualProb >= 0.45f || nlp.suggestivePromoProb >= 0.45f))
 
-        val textHasAdultVocabulary =
-            c.available && (c.contextualAdultScore > 0f || c.hardcoreKeywordScore > 0f)
-
-        if (textHasAdultVocabulary && (!visualHasSexualSignal || c.benignDialogueOrEducationalContext)) {
+        if (textHasAdultOrAccountSignal && (!visualHasSexualSignal || (c.available && c.benignDialogueOrEducationalContext))) {
             val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
             return FusedMultimodalDecision(
                 finalCategory = ContentCategory.NON_EXPLICIT.name,
@@ -291,24 +264,36 @@ object MultimodalFusionEngine {
                 corroboratingModalities = emptyList(),
                 uncertaintyPreserved = false,
                 dialogueOnlySuppressed = true,
-                fusionExplanation = "Suppressed text-only adult/medical vocabulary because visual frame is non-explicit",
+                fusionExplanation = "Suppressed text/account/link-only signal because visual frame is non-sexual",
                 decisionDurationMs = dur
             )
         }
 
-        // 3. Compute correlated text boost (de-duplicated across CaptionNode & OcrFrame)
-        val nlpSuggestiveBoost = if (ctx.executed && !nlpSaysNonSexual && visualHasSexualSignal && nlp.suggestivePromoProb >= 0.45f) {
-            (nlp.suggestivePromoProb * 0.14f).coerceIn(0f, MAX_TEXT_CORROBORATION_BOOST)
+        // 3. Compute correlated text + adult account/link score booster (ONLY when visualHasSexualSignal is true!)
+        val nlpBoost = if (ctx.executed && !nlpSaysNonSexual && visualHasSexualSignal) {
+            maxOf(
+                if (nlp.explicitSexualProb >= 0.50f) nlp.explicitSexualProb * 0.16f else 0f,
+                if (nlp.suggestivePromoProb >= 0.45f) nlp.suggestivePromoProb * 0.14f else 0f
+            ).coerceIn(0f, MAX_TEXT_CORROBORATION_BOOST)
         } else {
             0f
         }
-        val rawTextBoost = if (c.available && !c.benignDialogueOrEducationalContext && visualHasSexualSignal) {
-            maxOf(c.hardcoreKeywordScore * 0.14f, c.contextualAdultScore * 0.10f, o.visualTextConfidenceBoost, nlpSuggestiveBoost)
+        val captionBoost = if (c.available && !c.benignDialogueOrEducationalContext && visualHasSexualSignal) {
+            maxOf(c.hardcoreKeywordScore * 0.14f, c.contextualAdultScore * 0.10f, o.visualTextConfidenceBoost, nlpBoost)
                 .coerceIn(0f, MAX_TEXT_CORROBORATION_BOOST)
         } else {
-            nlpSuggestiveBoost
+            nlpBoost
         }
-        if (rawTextBoost > 0.02f) {
+        val effectiveAccountLinkBoost = if (hasAdultAccountOrLink && visualHasSexualSignal && !nlpSaysNonSexual) {
+            adultAccountOrLinkBoost
+        } else {
+            0f
+        }
+        val rawTextBoost = maxOf(captionBoost, effectiveAccountLinkBoost)
+            .coerceIn(0f, MAX_ADULT_ACCOUNT_LINK_BOOST)
+        if (effectiveAccountLinkBoost > 0.02f) {
+            corroborating.add("ADULT_ACCOUNT_OR_LINK_BOOST")
+        } else if (rawTextBoost > 0.02f) {
             corroborating.add("CAPTION_TEXT")
         }
 
@@ -323,41 +308,73 @@ object MultimodalFusionEngine {
             0f
         }
 
-        val totalCorroborationBoost = (rawTextBoost + audioBoost).coerceIn(0f, 0.18f)
+        val totalCorroborationBoost = (rawTextBoost + audioBoost).coerceIn(0f, 0.26f)
         val boostedConfidence = (v.confidence + totalCorroborationBoost).coerceIn(0f, 1f)
 
-        // 5. Category-specific threshold evaluation with uncertainty preservation
-        val (shouldIntervene, finalCategory) = when (v.predictedCategory) {
+        // 5. Category-specific threshold evaluation with adult-account/link likelihood boosting
+        //    and uncertainty preservation.
+        val (shouldIntervene, finalCategory, finalEffectiveConf) = when (v.predictedCategory) {
             ContentCategory.EXPLICIT.name -> {
-                val eff = maxOf(boostedConfidence, v.explicitScore, v.pornScore)
-                (eff >= policy.explicitThreshold) to ContentCategory.EXPLICIT.name
+                val eff = maxOf(boostedConfidence, (v.explicitScore + totalCorroborationBoost).coerceIn(0f, 1f), (v.pornScore + totalCorroborationBoost).coerceIn(0f, 1f))
+                Triple(eff >= policy.explicitThreshold, ContentCategory.EXPLICIT.name, eff)
             }
             ContentCategory.NUDITY.name -> {
-                val eff = maxOf(boostedConfidence, v.nudityScore, v.pornScore)
-                (eff >= policy.nudityThreshold) to ContentCategory.NUDITY.name
+                val eff = maxOf(boostedConfidence, (v.nudityScore + totalCorroborationBoost).coerceIn(0f, 1f), (v.pornScore + totalCorroborationBoost).coerceIn(0f, 1f))
+                Triple(eff >= policy.nudityThreshold, ContentCategory.NUDITY.name, eff)
             }
             ContentCategory.SEXUAL_ACTIVITY.name -> {
-                val eff = maxOf(boostedConfidence, v.sexualActivityScore)
-                (eff >= policy.sexualActivityThreshold) to ContentCategory.SEXUAL_ACTIVITY.name
+                val eff = maxOf(boostedConfidence, (v.sexualActivityScore + totalCorroborationBoost).coerceIn(0f, 1f))
+                Triple(eff >= policy.sexualActivityThreshold, ContentCategory.SEXUAL_ACTIVITY.name, eff)
             }
             ContentCategory.SUGGESTIVE.name -> {
-                val eff = maxOf(boostedConfidence, v.sexyScore)
+                val eff = maxOf(boostedConfidence, (v.sexyScore + totalCorroborationBoost).coerceIn(0f, 1f))
                 val trig = policy.interveneOnSuggestiveInStrict &&
                     eff >= policy.suggestiveThresholdStrict
-                trig to ContentCategory.SUGGESTIVE.name
+                Triple(trig, ContentCategory.SUGGESTIVE.name, eff)
             }
-            ContentCategory.UNCERTAIN.name -> {
-                false to ContentCategory.UNCERTAIN.name
+            ContentCategory.UNCERTAIN.name,
+            ContentCategory.NON_EXPLICIT.name -> {
+                // When an adult account name or link boosts a borderline visual frame that ALREADY
+                // has genuine sexual/suggestive visual evidence, evaluate the boosted likelihood score.
+                val visualSexualBase = maxOf(
+                    v.pornScore,
+                    v.sexyScore,
+                    v.hentaiScore,
+                    if (v.stage2Triggered) v.stage2NsfwScore else 0f
+                )
+                val hasSubstantialBorderlineVisual =
+                    v.pornScore >= 0.28f ||
+                        v.sexyScore >= 0.42f ||
+                        v.hentaiScore >= 0.35f ||
+                        (v.stage2Triggered && v.stage2NsfwScore >= 0.42f)
+                if (effectiveAccountLinkBoost > 0f && hasSubstantialBorderlineVisual) {
+                    val boostedLikelihood = (visualSexualBase + totalCorroborationBoost).coerceIn(0f, 1f)
+                    when {
+                        (v.pornScore >= 0.42f || (v.stage2Triggered && v.stage2NsfwScore >= 0.50f)) &&
+                            boostedLikelihood >= policy.explicitThreshold -> {
+                            Triple(true, ContentCategory.EXPLICIT.name, boostedLikelihood)
+                        }
+                        policy.interveneOnSuggestiveInStrict &&
+                            boostedLikelihood >= policy.suggestiveThresholdStrict -> {
+                            Triple(true, ContentCategory.SUGGESTIVE.name, boostedLikelihood)
+                        }
+                        else -> {
+                            Triple(false, v.predictedCategory, boostedConfidence)
+                        }
+                    }
+                } else {
+                    Triple(false, v.predictedCategory, v.confidence)
+                }
             }
             else -> {
-                false to ContentCategory.NON_EXPLICIT.name
+                Triple(false, ContentCategory.NON_EXPLICIT.name, v.confidence)
             }
         }
 
         val dur = maxOf(0L, (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000L)
         return FusedMultimodalDecision(
             finalCategory = finalCategory,
-            finalConfidence = boostedConfidence,
+            finalConfidence = finalEffectiveConf.coerceIn(0f, 1f),
             shouldIntervene = shouldIntervene,
             primaryModality = "VISUAL",
             corroboratingModalities = corroborating,
