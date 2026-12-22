@@ -1,6 +1,7 @@
 package com.paulfruitful.screenguard.classifier
 
 import com.paulfruitful.screenguard.accessibility.ActiveWindowResolver
+import com.paulfruitful.screenguard.accessibility.PipDismissController
 import com.paulfruitful.screenguard.accessibility.ScreenTextContextAnalyzer
 import com.paulfruitful.screenguard.multimodal.AdultAccountDirectory
 import com.paulfruitful.screenguard.multimodal.AudioPlaybackEvidence
@@ -347,6 +348,47 @@ class FalsePositiveAndStrictnessTest {
             "Tiny status pill must not be treated as PiP",
             ActiveWindowResolver.isFloatingPipLikeWindow(280, 80, screenW, screenH)
         )
+    }
+
+    @Test
+    fun pipDismissController_matchesCloseButtonsAndComputesDismissCoordinates() {
+        // Must match genuine PiP close/dismiss buttons across AOSP/Samsung/Xiaomi SystemUI
+        assertTrue(PipDismissController.isPipCloseNode("Close", null, "com.android.systemui:id/dismiss"))
+        assertTrue(PipDismissController.isPipCloseNode("Exit picture-in-picture", null, null))
+        assertTrue(PipDismissController.isPipCloseNode(null, "Dismiss", null))
+        assertTrue(PipDismissController.isPipCloseNode(null, null, "com.android.systemui:id/pip_dismiss"))
+
+        // Must NEVER click expand, fullscreen, settings, or play/pause controls
+        assertFalse(PipDismissController.isPipCloseNode("Expand", null, "com.android.systemui:id/expand"))
+        assertFalse(PipDismissController.isPipCloseNode("Fullscreen", null, null))
+        assertFalse(PipDismissController.isPipCloseNode("Settings", null, "com.android.systemui:id/settings"))
+        assertFalse(PipDismissController.isPipCloseNode("Play", null, "com.android.systemui:id/play_pause"))
+        assertFalse(PipDismissController.isPipCloseNode("Pause", null, null))
+
+        // Drag-to-dismiss from top-right PiP window -> bottom-center dismiss circle
+        val drag = PipDismissController.computeDragToDismissEndpoints(
+            pipLeft = 650,
+            pipTop = 110,
+            pipRight = 1065,
+            pipBottom = 830,
+            screenWidth = 1080,
+            screenHeight = 2400
+        )
+        assertEquals(857.5f, drag.startX, 1f)
+        assertEquals(470f, drag.startY, 1f)
+        assertEquals(540f, drag.endX, 1f)
+        assertEquals(2136f, drag.endY, 1f)
+
+        // Top-right X tap point stays inside PiP bounds
+        val closeTap = PipDismissController.computeTopRightCloseTapPoint(
+            pipLeft = 650,
+            pipTop = 110,
+            pipRight = 1065,
+            pipBottom = 830,
+            density = 2.75f
+        )
+        assertTrue(closeTap.x in 950f..1060f)
+        assertTrue(closeTap.y in 115f..220f)
     }
 
     @Test

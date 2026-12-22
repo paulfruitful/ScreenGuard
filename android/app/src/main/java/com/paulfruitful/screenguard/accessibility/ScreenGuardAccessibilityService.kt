@@ -437,7 +437,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         }
 
         if (!prefs.protectionEnabled) return
-        if (ProtectionCoordinator.isOverlayVisible()) return
+        if (ProtectionCoordinator.isOverlayVisible() || PipDismissController.isDismissing()) return
         val activePkg = currentForegroundPackage
         val isWindowsChanged = eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         val allowForPip = lastKnownHasPipWindow || isWindowsChanged
@@ -548,7 +548,7 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (!bypassSelfExclusion && ProtectionCoordinator.isOverlayVisible()) {
+        if (!bypassSelfExclusion && (ProtectionCoordinator.isOverlayVisible() || PipDismissController.isDismissing())) {
             return ProcessedScreenshotOutcome(
                 succeeded = false,
                 originalWidth = 0,
@@ -1040,8 +1040,9 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
                     if (!isScreenInteractive()) continue
                     val prefs = LocalStorage.getPreferences(applicationContext)
                     if (!prefs.protectionEnabled) continue
-                    // Never probe or flash the Protective Shield / Cool-Off screen while it is visible.
-                    if (ProtectionCoordinator.isOverlayVisible()) continue
+                    // Never probe or flash the Protective Shield / Cool-Off screen while it is visible
+                    // or while a PiP dismissal gesture/eviction sequence is running.
+                    if (ProtectionCoordinator.isOverlayVisible() || PipDismissController.isDismissing()) continue
                     if (frameScheduler.isFrameInFlight) continue
 
                     val elapsedSinceCapture = System.currentTimeMillis() - lastScreenshotTimestamp

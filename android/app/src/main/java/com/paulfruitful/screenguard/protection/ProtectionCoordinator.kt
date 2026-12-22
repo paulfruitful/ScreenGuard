@@ -12,6 +12,7 @@ import android.provider.Browser
 import com.paulfruitful.screenguard.MainActivity
 import com.paulfruitful.screenguard.accessibility.ActiveWindowResolver
 import com.paulfruitful.screenguard.accessibility.PipAndMediaBlocker
+import com.paulfruitful.screenguard.accessibility.PipDismissController
 import com.paulfruitful.screenguard.accessibility.ScreenGuardAccessibilityService
 import com.paulfruitful.screenguard.accountability.AccountabilityManager
 import com.paulfruitful.screenguard.bridge.EventBridge
@@ -251,6 +252,7 @@ object ProtectionCoordinator {
         // (OEM screenshot capture tools like com.miui.screenshot / smartcapture, SystemUI, toasts,
         // volume panels, IMEs) or while our own shutdown/Cool-Off flow is active.
         if (ActiveWindowResolver.isTransientSystemOverlay(newPackageName) ||
+            PipDismissController.isDismissing() ||
             overlayController?.isInInteractiveBreakOrCoolOff() == true ||
             nowMs < suppressHideOnAppSwitchUntilMs
         ) {
@@ -489,7 +491,48 @@ object ProtectionCoordinator {
         }
 
         // Porn Shield "Return to Safe Browsing" / Doomscroll Strong "Return to Safe Home":
-        // Close video/PiP, exit offending page, go Home, kill background process, and open Screen Guard Home.
+        // If a Picture-in-Picture (PiP) video is active, terminate the PiP window behind our
+        // 100% opaque shield first (gesture close -> drag-to-dismiss -> single-slot PiP eviction)
+        // before returning to Screen Guard Home, so the PiP never lingers and re-triggers a loop!
+        val service = ScreenGuardAccessibilityService.getActiveInstance()
+        val hasPipActive = targetPkg == "pip_overlay" ||
+            (service != null && ActiveWindowResolver.hasPictureInPictureWindow(service))
+
+        if (hasPipActive) {
+            suppressHideOnAppSwitchUntilMs = System.currentTimeMillis() + 5_000L
+            overlayController?.setCheckSafetyFeedback(
+                checking = true,
+                statusText = "Closing floating video…"
+            )
+            PipDismissController.dismissActivePipWindows(
+                context = ctx,
+                service = service,
+                overlayController = overlayController,
+                extraTargetPackages = listOf(targetPkg)
+            ) { dismissed ->
+                decisionEngine.resetAll()
+                clearActiveMetadata()
+                suppressHideOnAppSwitchUntilMs = System.currentTimeMillis() + 1_800L
+                navigateToApplicationHomePage(ctx, targetPkg)
+                mainHandler.postDelayed({
+                    overlayController?.setCheckSafetyFeedback(checking = false, statusText = null)
+                    overlayController?.hideProtection()
+                    EventBridge.emitProtectionStateChanged(getActivitySummary(ctx))
+                }, 360L)
+                LocalStorage.appendActivityLog(
+                    ctx,
+                    ActivityLogRecord(
+                        type = "SERVICE_STATE",
+                        title = "User Clicked 'Return to Safe Browsing' (PiP Closed)",
+                        detail = "Dismissed floating PiP video (dismissed=$dismissed) for ${reason.appLabel} ($targetPkg) and returned to safe Home.",
+                        packageName = targetPkg
+                    )
+                )
+            }
+            return
+        }
+
+        // Standard (non-PiP) app shutdown: close video, exit offending page, go Home, kill background process
         suppressHideOnAppSwitchUntilMs = System.currentTimeMillis() + 2000L
         closeAndShutdownUnderlyingApp(ctx, targetPkg)
         clearActiveMetadata()
@@ -683,8 +726,24 @@ object ProtectionCoordinator {
             }
         )
 
-        // 2. Behind the opaque Cool-Off Room overlay, exit video/PiP, exit page, go Home, and shut down the app
-        if (!appAlreadyClosed) {
+        // 2. Behind the opaque Cool-Off Room overlay, terminate any active PiP window AND shut down
+        //    the offending app so nothing lingers when Cool-Off finishes.
+        val service = ScreenGuardAccessibilityService.getActiveInstance()
+        val hasPipActive = targetPkg == "pip_overlay" ||
+            (service != null && ActiveWindowResolver.hasPictureInPictureWindow(service))
+        if (hasPipActive) {
+            suppressHideOnAppSwitchUntilMs = System.currentTimeMillis() + 5_000L
+            PipDismissController.dismissActivePipWindows(
+                context = ctx,
+                service = service,
+                overlayController = overlayController,
+                extraTargetPackages = listOf(targetPkg)
+            ) {
+                if (!appAlreadyClosed) {
+                    closeAndShutdownUnderlyingApp(ctx, targetPkg)
+                }
+            }
+        } else if (!appAlreadyClosed) {
             closeAndShutdownUnderlyingApp(ctx, targetPkg)
         }
 
@@ -754,16 +813,36 @@ object ProtectionCoordinator {
 
     private fun handleOpenScripture(reason: ProtectionReason, verse: MinistryBibleVerse) {
         val ctx = appContext ?: return
+        val targetPkg = reason.packageName.ifBlank {
+            ScreenGuardAccessibilityService.currentForegroundPackage
+        }
+        val service = ScreenGuardAccessibilityService.getActiveInstance()
+        val hasPipActive = targetPkg == "pip_overlay" ||
+            (service != null && ActiveWindowResolver.hasPictureInPictureWindow(service))
+        if (hasPipActive) {
+            suppressHideOnAppSwitchUntilMs = System.currentTimeMillis() + 4_500L
+            PipDismissController.dismissActivePipWindows(
+                context = ctx,
+                service = service,
+                overlayController = overlayController,
+                extraTargetPackages = listOf(targetPkg)
+            ) {
+                overlayController?.hideProtection()
+                decisionEngine.resetAll()
+                clearActiveMetadata()
+                LocalStorage.recordReturnToSafetyClicked(ctx)
+                BibleVerseRepository.openScriptureInBibleAppOrWeb(ctx, verse)
+                EventBridge.emitProtectionStateChanged(getActivitySummary(ctx))
+            }
+            return
+        }
+
         overlayController?.hideProtection()
         decisionEngine.resetAll()
         clearActiveMetadata()
         LocalStorage.recordReturnToSafetyClicked(ctx)
 
-        val targetPkg = reason.packageName.ifBlank {
-            ScreenGuardAccessibilityService.currentForegroundPackage
-        }
         // Exit the offending post/screen in the background before opening the Bible app / Bible.com
-        val service = ScreenGuardAccessibilityService.getActiveInstance()
         if (service != null && targetPkg != SELF_PACKAGE) {
             try {
                 service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)

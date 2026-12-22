@@ -51,6 +51,7 @@ interface OverlayController {
     fun hideProtection()
     fun fadeOutProtection()
     fun setTemporarilyTransparentForProbe(transparent: Boolean)
+    fun setTouchPassthroughForSystemDismiss(passthrough: Boolean)
     fun updateProtection(reason: ProtectionReason)
     fun ensureVisibleOnUnlock()
     fun setCheckSafetyFeedback(checking: Boolean, statusText: String? = null)
@@ -319,6 +320,24 @@ class ScreenGuardOverlayController(
             val view = rootOverlayView ?: return@runOnMain
             if (!isOverlayAttached) return@runOnMain
             view.alpha = if (transparent) 0f else 1f
+        }
+    }
+
+    override fun setTouchPassthroughForSystemDismiss(passthrough: Boolean) {
+        runOnMain {
+            val view = rootOverlayView ?: return@runOnMain
+            val wm = attachedWindowManager ?: return@runOnMain
+            if (!isOverlayAttached || !view.isAttachedToWindow) return@runOnMain
+            try {
+                val params = view.layoutParams as? WindowManager.LayoutParams ?: return@runOnMain
+                params.flags = if (passthrough) {
+                    params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                } else {
+                    params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                }
+                wm.updateViewLayout(view, params)
+            } catch (_: Exception) {
+            }
         }
     }
 

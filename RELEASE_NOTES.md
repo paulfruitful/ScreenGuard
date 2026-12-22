@@ -1,4 +1,4 @@
-# Screen Guard v1.7.0 — Release Notes
+# Screen Guard v1.7.1 — Release Notes
 
 **Browse Safe. Live Free.**  
 *Release Date: December 22, 2026 | Platform: Android 11–17 (32-bit & 64-bit ARM)*
@@ -7,29 +7,24 @@
 
 ## Overview
 
-Screen Guard v1.7.0 adds dedicated Picture-in-Picture (PiP) native-resolution video cropping and detection, converts adult account names and links into calibrated visual likelihood score boosters (instead of casting the shield over text alone), and tightens dual-model visual precision to dramatically reduce false positives on non-sexual content.
+Screen Guard v1.7.1 introduces a multi-stage Picture-in-Picture (PiP) terminator that reliably closes floating PiP videos behind the opaque Protective Shield when tapping **Return to Safe Browsing**, entering the **Cool-Off Room**, or opening **Scripture**—eliminating the PiP re-trigger and Cool-Off loop.
 
 ---
 
-## What's New in v1.7.0
+## What's New in v1.7.1
 
-### Picture-in-Picture (PiP) Porn Detection
-- **Exact PiP Window Detection:** `ActiveWindowResolver` now locates exact screen bounds for both standard Android PiP windows (`isInPictureInPictureMode`) and OEM/MIUI floating PiP-sized application windows.
-- **Native-Resolution PiP Cropping:** `ScreenshotProcessor` extracts native-resolution `224x224` crops of active PiP windows and evaluates them directly through Stage 1 (MobileNetV2) + Stage 2 (OpenNSFW ResNet-50), preventing small corner PiP videos from being diluted by the surrounding home screen or app UI.
-- **PiP-Aware Verification & Hashing:** Launcher/home-screen dark wallpaper and app icon grids no longer skip or falsely veto explicit PiP videos, and PiP crops are included in perceptual frame hashing so live PiP playback over a static screen is always scanned.
-
-### Adult Account Names & Links as Score Boosters
-- **No Text-Only Shield Casts:** Removed instant text-only shield triggers when merely seeing an adult account handle, name, or link on a non-sexual screen.
-- **Visual Likelihood Boosting:** Adult account names, handles, brands, and adult links now act as calibrated score boosters (`+0.14` to `+0.22`) in `MultimodalFusionEngine` that increase the likelihood score when visual evidence is sexual or suggestive.
-
-### Reduced False Positives on Non-Sexual Content
-- **Stronger Dual-Model Corroboration:** Tightened Stage 2 (OpenNSFW ResNet-50) corroboration on native ROI crops, taxonomy resolution, and `ProactiveShieldGate` so single-model hallucinations on everyday photos, clothing, fitness, or UI screens do not cast the shield.
-- **Stale Text Expiry:** Added a 4-second TTL and tighter scroll trimming in `ScreenTextContextAnalyzer` so scrolled-past adult handles or links never bleed onto subsequent non-sexual posts.
-- **Higher Precision Floors:** Raised category intervention thresholds (`nudity`, `sexualActivity`, and `suggestive`) while preserving fast dual-model detection on genuine explicit content.
+### Guaranteed Picture-in-Picture (PiP) Dismissal Behind the Opaque Shield
+- **Multi-Stage `PipDismissController`:** When a floating PiP video is active and you tap **Return to Safe Browsing** (or enter **Cool-Off** / open **Scripture**), Screen Guard keeps the Protective Shield 100% opaque while terminating the PiP window underneath:
+  - **Stage 1A:** Taps the PiP window to wake SystemUI controls and clicks any `Close` / `Dismiss` accessibility node.
+  - **Stage 1B:** Drags the PiP window smoothly to Android's universal bottom-center dismiss circle (`50% W, 89% H`) via Accessibility gestures.
+  - **Stage 1C:** Wakes controls and taps the top-right `X` close corner inside the PiP box.
+  - **Stage 2 (`PipEvictionActivity`):** Launches an ephemeral blank internal PiP activity for ~160 ms to evict stubborn third-party PiP windows from Android's single pinned-task slot, then immediately removes itself (`finishAndRemoveTask()`).
+  - **Stage 3:** Expands stubborn OEM freeform windows, sends `BACK` × 2 + `HOME`, pauses media, and kills the background process now that the PiP is no longer visible.
+- **No PiP Re-Trigger or Cool-Off Loop:** Screen Guard pauses frame scanning and trigger counting while `PipDismissController` is actively closing a PiP window, preventing repeated shield activations and accidental Cool-Off escalations.
 
 ---
 
 ## Privacy Guarantee
 
-- **100% On-Device Processing:** All visual classification, PiP cropping, OCR/NLP score boosting, and shield decisions run strictly on your device.
+- **100% On-Device Processing:** All PiP detection, dismissal gestures, and protection logic stay strictly on your device.
 - **Zero External Uploads:** No screenshots, audio, browsing history, or secrets are ever uploaded.
