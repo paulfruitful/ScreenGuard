@@ -1,26 +1,25 @@
-# Screen Guard v1.8.1 — Release Notes
+# Screen Guard v1.8.2 — Release Notes
 
 **Browse Safe. Live Free.**  
-*Release Date: December 22, 2026 | Platform: Android 11–17 (32-bit & 64-bit ARM)*
+*Release Date: December 24, 2026 | Platform: Android 11–17 (32-bit & 64-bit ARM)*
 
 ---
 
 ## Overview
 
-Screen Guard v1.8.1 adds a transparent **Settings Force-Stop & Tamper Guard** (with a clear explanation card whenever Protection Lock redirects you) and live **Always-On VPN** status & quick-setup controls in the Protect tab—protecting against Force Stop even on non-ADB / non-Device-Owner phones.
+Screen Guard v1.8.2 fixes the Android 14–16 `ForegroundServiceDidNotStartInTimeException` crash loop in `ProtectionRecoveryService` and upgrades the **Settings Force-Stop Guard** for Xiaomi HyperOS / MIUI (`com.miui.securitycenter`) and stock Android App Info screens.
 
 ---
 
-## What's New in v1.8.1
+## What's New in v1.8.2
 
-### Transparent Settings Force-Stop & Tamper Guard (No ADB Required)
-- **Guards Screen Guard Tamper Screens While Locked:** When Protection Lock (or Lock for Life) is active and permissions are healthy, `SettingsTamperGuard` detects attempts to open **App Info → Screen Guard** (`Force Stop`, `Clear Data`, `Uninstall`), **Accessibility → Screen Guard** (disable), or **Device Admin** deactivation across stock Android, Xiaomi HyperOS/MIUI (`com.miui.securitycenter`), Samsung, Oppo/OnePlus, Vivo, and Huawei settings.
-- **Clear "Why You Were Redirected" Explanation Card:** Immediately after navigating away, Screen Guard shows a calm, plain-language explanation card telling you why you were redirected and how to unlock Protection Lock in the **Protect** tab—so you are never surprised or confused.
-- **Zero Disruption to Normal Settings:** Never blocks other apps' App Info, Settings → Accounts, Wi-Fi, Display, Battery, initial setup, or the 1-minute reset grace period.
+### Crash Loop & Notification Storm Fix
+- **Eliminated `ForegroundServiceDidNotStartInTimeException`:** Replaced repeated `ContextCompat.startForegroundService()` calls to `ProtectionRecoveryService` with a crash-safe, deduplicated in-process recovery monitor backed by `ProtectionHealthJobService` and `DnsFilterVpnService`.
+- **Throttled Disconnect Notifications & Job Rescheduling:** Prevented urgent notification `4109` and recovery job scheduling from spamming every 400 ms while disconnected.
 
-### Always-On VPN Detection & Shortcut
-- **Live Always-On VPN Verification:** Reports live Android `VpnService.isAlwaysOn` and `isLockdownEnabled` status inside a new **Force-Stop & VPN Guard** card in the **Protect** tab.
-- **One-Tap Android VPN Settings Shortcut:** Guides users to enable **Always-on VPN** (keeping **Block connections without VPN** off for our DNS-only local VPN so normal browsing stays unbroken).
+### Reliable Xiaomi HyperOS & Android Force-Stop Prevention
+- **Dedicated Settings UI Tree Reader:** Increased the Settings App-Info inspection budget to 220 nodes / 200 ms so bottom action bars (`split_action_bar` with **Force stop**, **Uninstall**, and **Clear cache/data** on Xiaomi HyperOS `com.miui.securitycenter`) are always captured.
+- **Instant Header + Animation-Settle Detection:** Matches `App info` + `Screen Guard` immediately (with 0 ms, 180 ms, and 420 ms retries on window transitions), checks both `eventPkg` and `activePkg`, and no longer requires `SYSTEM_ALERT_WINDOW` when `TYPE_ACCESSIBILITY_OVERLAY` is active.
 
 ---
 

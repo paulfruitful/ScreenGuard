@@ -78,10 +78,12 @@ object SettingsTamperGuard {
     )
 
     private val APP_INFO_TAMPER_TERMS = listOf(
+        "app info",
         "force stop",
         "clear data",
         "clear storage",
         "clear all data",
+        "clear cache",
         "uninstall",
         "uninstall updates",
         "disable app"
@@ -206,22 +208,34 @@ object SettingsTamperGuard {
     ): Boolean {
         val appCtx = service.applicationContext
         if (!isWatchedSettingsPackage(packageName)) return false
-        if (!AccountabilityManager.isLockActive(appCtx)) return false
+        AccountabilityManager.init(appCtx)
+        val lockActive = AccountabilityManager.isLockActive(appCtx)
+        if (!lockActive) {
+            android.util.Log.d("SG_TAMPER_GUARD", "Skip pkg=$packageName lockActive=false")
+            return false
+        }
 
         val nowElapsed = android.os.SystemClock.elapsedRealtime()
         val last = lastRedirectElapsedMs.get()
         if (last > 0L && (nowElapsed - last) < MIN_REDIRECT_INTERVAL_MS) return false
 
+        // TYPE_ACCESSIBILITY_OVERLAY does not require SYSTEM_ALERT_WINDOW; only require
+        // that Accessibility itself is connected & enabled so setup/recovery is never blocked.
         val permissionsHealthy = ScreenGuardAccessibilityService.isServiceConnected() &&
-            ScreenGuardAccessibilityService.isAccessibilityServiceEnabledInSettings(appCtx) &&
-            (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(appCtx))
+            ScreenGuardAccessibilityService.isAccessibilityServiceEnabledInSettings(appCtx)
         val inGraceWindow = LocalStorage.getAlertGraceUntilMs(appCtx) > System.currentTimeMillis()
-        if (!permissionsHealthy || inGraceWindow) return false
+        if (!permissionsHealthy || inGraceWindow) {
+            android.util.Log.d(
+                "SG_TAMPER_GUARD",
+                "Skip pkg=$packageName healthy=$permissionsHealthy grace=$inGraceWindow"
+            )
+            return false
+        }
 
         val visibleText = buildString {
             if (inlineText.isNotBlank()) append(inlineText).append(' ')
             val treeText = try {
-                ScreenTextContextAnalyzer.extractVisibleWindowTextQuick(
+                extractSettingsWindowText(
                     service = service,
                     targetPackageName = packageName
                 )
@@ -239,6 +253,10 @@ object SettingsTamperGuard {
             lockForLife = lockForLife,
             permissionsHealthy = permissionsHealthy,
             inGraceWindow = inGraceWindow
+        )
+        android.util.Log.i(
+            "SG_TAMPER_GUARD",
+            "Inspected pkg=$packageName block=${match.shouldBlock} kind=${match.kind} textLen=${visibleText.length}"
         )
         if (!match.shouldBlock) return false
 
@@ -264,7 +282,7 @@ object SettingsTamperGuard {
                     service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                 } catch (_: Exception) {
                 }
-            }, 140L)
+            }, 120L)
             showExplanationNotice(
                 service = service,
                 title = match.title,
@@ -273,6 +291,99 @@ object SettingsTamperGuard {
             )
         }
         return true
+    }
+
+    /**
+     * Thorough off-main-thread Settings / App-Info tree reader (<= 220 nodes, <= 200 ms budget).
+     * Reads all text and contentDescription fields across the active Settings window (including
+     * bottom `split_action_bar` Force stop / Uninstall buttons on Xiaomi HyperOS / MIUI).
+     */
+    private fun extractSettingsWindowText(
+        service: AccessibilityService,
+        targetPackageName: String
+    ): String {
+        if (Looper.myLooper() == Looper.getMainLooper()) return ""
+        val roots = mutableListOf<android.view.accessibility.AccessibilityNodeInfo>()
+        try {
+            service.rootInActiveWindow?.let { active ->
+                val pkg = active.packageName?.toString().orEmpty()
+                if (pkg != SELF_PACKAGE && (pkg == targetPackageName || isWatchedSettingsPackage(pkg))) {
+                    roots.add(active)
+                } else {
+                    @Suppress("DEPRECATION")
+                    try { active.recycle() } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (roots.isEmpty()) {
+            try {
+                val windows = service.windows
+                if (!windows.isNullOrEmpty()) {
+                    for (win in windows) {
+                        if (win.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                        val root = try { win.root } catch (_: Exception) { null } ?: continue
+                        val pkg = root.packageName?.toString().orEmpty()
+                        if (pkg != SELF_PACKAGE && (pkg == targetPackageName || isWatchedSettingsPackage(pkg))) {
+                            roots.add(root)
+                            if (roots.size >= 2) break
+                        } else {
+                            @Suppress("DEPRECATION")
+                            try { root.recycle() } catch (_: Exception) {}
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (roots.isEmpty()) return ""
+
+        val sb = StringBuilder(1024)
+        val startMs = android.os.SystemClock.elapsedRealtime()
+        var visited = 0
+        for (root in roots) {
+            val queue = ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+            queue.add(root)
+            try {
+                while (queue.isNotEmpty() && visited < 220) {
+                    if ((android.os.SystemClock.elapsedRealtime() - startMs) >= 200L) break
+                    val node = queue.removeFirst()
+                    visited++
+                    try {
+                        val t = node.text?.toString()?.trim()
+                        if (!t.isNullOrBlank() && t.length <= 200) {
+                            sb.append(t).append(' ')
+                        }
+                        val d = node.contentDescription?.toString()?.trim()
+                        if (!d.isNullOrBlank() && d.length <= 160) {
+                            sb.append(d).append(' ')
+                        }
+                        if (sb.length >= 2400) break
+                        val childCount = node.childCount.coerceAtMost(32)
+                        for (i in 0 until childCount) {
+                            if (visited + queue.size >= 220) break
+                            node.getChild(i)?.let { queue.addLast(it) }
+                        }
+                    } finally {
+                        if (node !== root) {
+                            @Suppress("DEPRECATION")
+                            try { node.recycle() } catch (_: Exception) {}
+                        }
+                    }
+                }
+            } finally {
+                while (queue.isNotEmpty()) {
+                    val leftover = queue.removeFirst()
+                    if (leftover !== root) {
+                        @Suppress("DEPRECATION")
+                        try { leftover.recycle() } catch (_: Exception) {}
+                    }
+                }
+                @Suppress("DEPRECATION")
+                try { root.recycle() } catch (_: Exception) {}
+            }
+        }
+        return sb.toString().trim()
     }
 
     fun dismissExplanationNotice() {

@@ -63,6 +63,15 @@ object AccessibilityDisconnectAlertManager {
     private var lastAlertShownMs: Long = 0L
 
     @Volatile
+    private var lastNotificationPostedMs: Long = 0L
+
+    @Volatile
+    private var lastNotificationFaultKind: AlertFaultKind = AlertFaultKind.NONE
+
+    @Volatile
+    private var lastJobScheduledMs: Long = 0L
+
+    @Volatile
     private var attachedWindowManager: WindowManager? = null
 
     @Volatile
@@ -190,7 +199,14 @@ object AccessibilityDisconnectAlertManager {
         }
 
         if (decision.shouldPostNotification) {
-            postUrgentNotification(appCtx, decision.faultKind, lockActive)
+            val notifDue = (now - lastNotificationPostedMs) >= 15_000L ||
+                decision.faultKind != lastNotificationFaultKind ||
+                forceImmediate
+            if (notifDue) {
+                lastNotificationPostedMs = now
+                lastNotificationFaultKind = decision.faultKind
+                postUrgentNotification(appCtx, decision.faultKind, lockActive)
+            }
         }
 
         if (decision.shouldHideOverlayNow) {
@@ -215,7 +231,10 @@ object AccessibilityDisconnectAlertManager {
                 MIN_ALERT_INTERVAL_MS
             }
         }
-        ProtectionHealthJobService.scheduleRecoveryCheck(appCtx, delayMs = nextCheckDelay)
+        if ((now - lastJobScheduledMs) >= 4_000L || forceImmediate) {
+            lastJobScheduledMs = now
+            ProtectionHealthJobService.scheduleRecoveryCheck(appCtx, delayMs = nextCheckDelay)
+        }
         return true
     }
 

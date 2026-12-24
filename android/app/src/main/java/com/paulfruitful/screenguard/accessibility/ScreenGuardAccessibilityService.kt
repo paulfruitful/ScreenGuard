@@ -443,21 +443,34 @@ class ScreenGuardAccessibilityService : AccessibilityService() {
         val allowForPip = lastKnownHasPipWindow || isWindowsChanged
         if (activePkg.isBlank() || activePkg == "None") return
 
-        // Transparent Settings Force-Stop / Tamper Guard (runs off main thread, only on Settings/App-Info
-        // packages when Protection Lock is active; redirects away with a clear explanation card).
-        if (SettingsTamperGuard.isWatchedSettingsPackage(activePkg) &&
+        // Transparent Settings Force-Stop / Tamper Guard (runs off main thread on Settings/App-Info/
+        // Xiaomi SecurityCenter packages when Protection Lock is active; retries after animation settle
+        // so HyperOS/MIUI App Info is caught immediately with a clear explanation card).
+        val watchedSettingsPkg = when {
+            SettingsTamperGuard.isWatchedSettingsPackage(eventPkg) -> eventPkg!!
+            SettingsTamperGuard.isWatchedSettingsPackage(activePkg) -> activePkg
+            else -> null
+        }
+        if (watchedSettingsPkg != null &&
             (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-                eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+                eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED)
         ) {
             val inlineSnapshot = freshInlineText
-            val pkgSnapshot = activePkg
+            val isStateChange = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
             serviceScope.launch {
                 try {
-                    SettingsTamperGuard.inspectAndGuardIfNeeded(
-                        service = this@ScreenGuardAccessibilityService,
-                        packageName = pkgSnapshot,
-                        inlineText = inlineSnapshot
-                    )
+                    val delays = if (isStateChange) longArrayOf(0L, 180L, 420L) else longArrayOf(0L)
+                    for (waitMs in delays) {
+                        if (waitMs > 0L) delay(waitMs)
+                        val blocked = SettingsTamperGuard.inspectAndGuardIfNeeded(
+                            service = this@ScreenGuardAccessibilityService,
+                            packageName = watchedSettingsPkg,
+                            inlineText = inlineSnapshot
+                        )
+                        if (blocked) break
+                    }
                 } catch (_: Exception) {
                 }
             }
