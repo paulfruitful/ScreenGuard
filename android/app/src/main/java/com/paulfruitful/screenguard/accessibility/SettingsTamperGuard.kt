@@ -107,6 +107,7 @@ object SettingsTamperGuard {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val lastRedirectElapsedMs = AtomicLong(0L)
+    private val lastSeenSelfAppInfoElapsedMs = AtomicLong(0L)
 
     @Volatile
     private var noticeWindowManager: WindowManager? = null
@@ -219,10 +220,7 @@ object SettingsTamperGuard {
         val last = lastRedirectElapsedMs.get()
         if (last > 0L && (nowElapsed - last) < MIN_REDIRECT_INTERVAL_MS) return false
 
-        // TYPE_ACCESSIBILITY_OVERLAY does not require SYSTEM_ALERT_WINDOW; only require
-        // that Accessibility itself is connected & enabled so setup/recovery is never blocked.
-        val permissionsHealthy = ScreenGuardAccessibilityService.isServiceConnected() &&
-            ScreenGuardAccessibilityService.isAccessibilityServiceEnabledInSettings(appCtx)
+        val permissionsHealthy = ScreenGuardAccessibilityService.isServiceConnected()
         val inGraceWindow = LocalStorage.getAlertGraceUntilMs(appCtx) > System.currentTimeMillis()
         if (!permissionsHealthy || inGraceWindow) {
             android.util.Log.d(
@@ -245,10 +243,27 @@ object SettingsTamperGuard {
             if (treeText.isNotBlank()) append(treeText)
         }
 
+        val lowerVisible = visibleText.lowercase()
+        val mentionsSelfNow = lowerVisible.contains("screen guard") ||
+            lowerVisible.contains("screenguard") ||
+            lowerVisible.contains(SELF_PACKAGE)
+        if (mentionsSelfNow) {
+            lastSeenSelfAppInfoElapsedMs.set(nowElapsed)
+        }
+        // If user scrolled "Screen Guard" off the top of HyperOS App Info within the last 5s,
+        // still recognize Force Stop / Uninstall / Clear data as targeting Screen Guard.
+        val recentlySawSelfInSettings = !mentionsSelfNow &&
+            (nowElapsed - lastSeenSelfAppInfoElapsedMs.get()) in 1L..5_000L
+        val effectiveVisibleText = if (recentlySawSelfInSettings) {
+            "Screen Guard $visibleText"
+        } else {
+            visibleText
+        }
+
         val lockForLife = AccountabilityManager.isLockForLifeActive(appCtx)
         val match = detectTamperTarget(
             packageName = packageName,
-            visibleText = visibleText,
+            visibleText = effectiveVisibleText,
             lockActive = true,
             lockForLife = lockForLife,
             permissionsHealthy = permissionsHealthy,
