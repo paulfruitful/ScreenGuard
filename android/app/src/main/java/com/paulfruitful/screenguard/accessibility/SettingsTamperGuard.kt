@@ -402,19 +402,25 @@ object SettingsTamperGuard {
     }
 
     fun dismissExplanationNotice() {
-        mainHandler.post {
-            val view = noticeView
-            val wm = noticeWindowManager
-            noticeView = null
-            noticeWindowManager = null
-            if (view != null && wm != null) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dismissExplanationNoticeImmediate()
+        } else {
+            mainHandler.post { dismissExplanationNoticeImmediate() }
+        }
+    }
+
+    private fun dismissExplanationNoticeImmediate() {
+        val view = noticeView
+        val wm = noticeWindowManager
+        noticeView = null
+        noticeWindowManager = null
+        if (view != null && wm != null) {
+            try {
+                wm.removeViewImmediate(view)
+            } catch (_: Exception) {
                 try {
-                    wm.removeViewImmediate(view)
+                    wm.removeView(view)
                 } catch (_: Exception) {
-                    try {
-                        wm.removeView(view)
-                    } catch (_: Exception) {
-                    }
                 }
             }
         }
@@ -426,7 +432,7 @@ object SettingsTamperGuard {
         explanation: String,
         lockForLife: Boolean
     ) {
-        dismissExplanationNotice()
+        dismissExplanationNoticeImmediate()
 
         val canUseA11yOverlay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1
         val canUseAppOverlay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
@@ -595,7 +601,9 @@ object SettingsTamperGuard {
             wm.addView(root, layoutParams)
             noticeView = root
             noticeWindowManager = wm
-        } catch (_: Exception) {
+            android.util.Log.i("SG_TAMPER_GUARD", "Displayed explanation overlay type=$windowType")
+        } catch (e: Exception) {
+            android.util.Log.w("SG_TAMPER_GUARD", "Failed to display explanation overlay type=$windowType", e)
         }
     }
 
